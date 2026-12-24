@@ -40,6 +40,19 @@
 | **工作区指令**：查看和编辑实际的 `AGENTS.md` 与 `SOUL.md`。 | [![工作区指令编辑器](assets/octo-workspace.png)](assets/octo-workspace.png) |
 | **回复进度**：执行中支持三种展开方式，结束后折叠。 | [![Octo 进度卡的展开方式和结束状态](assets/octo-progress.png)](assets/octo-progress.png) |
 
+## v1.0.0 新能力与架构
+
+v1.0.0 完成模块化架构重构、弹性进度卡、实时控制命令与运维工作台整合：
+
+- **进度卡 WAF 403 弹性降级与去重**：遇到服务端 403 拦截时自动在精细展示卡与简洁卡之间弹性回退；统一真实工具标签与脱敏结果摘要，并对连续重复帧去重。
+- **上下文预算快照（Context Budget Snapshot）**：`DshHost.run()` 按 `rules > currentQuote > soul > groupHistory > attachmentPreview` 优先级执行 UTF-8 字节预算裁剪，并向回合传入深度冻结的 `turnSnapshot`。
+- **实时控制命令**：新增 `/status`（在线状态、身份、传输、模型/预设、任务计数、恢复状态与 WAF 计数）、`/rules`（规则来源/模式/长度/版本）、`/tools`（权限级别、范围与已挂载工具数）及 `/model [provider/model|preset]`（授权操作员可切换并持久化频道覆盖）。
+- **可选语音自动转写 (`autoTranscribeVoice`)**：默认关闭；仅在 User Bot、开启 `allowFiles` 且显式启用时执行，超限或失败时优雅回退而不阻塞主消息。
+- **受限频道覆盖 (`channelOverrides`)**：支持按频道覆写模型、预设、推理强度、工具范围、规则模式、超时与进度展开模式，严格执行防御性权限钳制（绝不突破账号权限上限）并隔离覆写会话键。
+- **版本化存储迁移 (`migrations.js`)**：SQLite schema 版本记录（`schema_version` / `migration_history`）与原子备份升级检查。
+- **生态与运维能力**：提供 `eco-cli` 工作台（零令牌泄漏的状态与 skill 片段）、`proactive-push` 主动推送桥（发送前实时校验 `allowsMessage`）、`doctor` 自检诊断、`review-queue` 待核查任务处置（忽略/归档/重排），以及共享 4 秒截止时间（`CLOSE_DEADLINE_MS = 4000`）的优雅停机。
+- **DAG 零循环模块化架构**：原三个单体文件拆分为高内聚子模块目录（`src/channel-api/`、`src/worker/`、`src/store/`），顶层 `src/channel-api.js`、`src/worker.js`、`src/store.js` 保留向后兼容门面与导出。由 `test/architecture-dag.test.js` 保证 `src/**/*.js` 静态导入图零环。
+
 ## 常见问题
 
 - **已安装却不能添加账号**：检查「Octo 服务端」地址和 DSH 凭据库，并确认已重启正确的 DSH Web 实例。

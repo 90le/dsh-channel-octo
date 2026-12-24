@@ -2,6 +2,15 @@
 
 核对日期：2026-11-10，目标版本 0.24.0。服务端有接口、机器人有权限、客户端能渲染、插件实际跑通是四种不同证据。通话、文档评论、Loop 后台任务和用户代发是不同权限面。
 
+## v1.0.0 模块化与运维能力补充
+
+v1.0.0 在保留全部原有 Bot 权限边界和向后兼容导出门面的基础上，新增并整合以下能力：
+
+- **DAG 零循环架构**：`src/channel-api.js`（→ `src/channel-api/{index,shared,groups,threads,messages,webhooks,cards,voice}.js`）、`src/worker.js`（→ `src/worker/{index,inbound,execution,delivery,commands,recovery}.js`）与 `src/store.js`（→ `src/store/{index,schema,jobs,conversations,recovery,proactive}.js`）全部拆分并由 `test/architecture-dag.test.js` 验证零循环依赖。
+- **弹性进度与上下文预算**：WAF 403 自动降级、工具标签与脱敏摘要、重复帧去重；`buildTurnSnapshot` 按优先级对 `soul`/`groupHistory`/`attachmentPreview` 做 UTF-8 字节预算裁剪并冻结快照。
+- **控制命令与可选覆盖**：实时 `/status`、`/rules`、`/tools`、`/model [arg]`；`channelOverrides`（严格钳制不越权 + 会话键隔离）与默认关闭的 `autoTranscribeVoice`（仅 User Bot + `allowFiles`）。
+- **版本化迁移与运维接口**：`src/migrations.js`（`schema_version` / `migration_history`）、`doctor`、`review-queue`（dismiss/archive/requeue）、`proactive-push`（实时准入检查）、`eco-cli` 工作台（不暴露凭据）以及 4 秒优雅关闭（`CLOSE_DEADLINE_MS = 4000`）。
+
 ## 尚未覆盖的操作与已知限制
 
 0.24 包含 66 项 User Bot 渠道操作，App Bot 私聊可用其中 15 项。展示卡、获准音频的转写、同步与持久表单及条件启用的代发另行挂载；每轮实际可用工具受 Bot 类型、频道、宿主工具范围和操作权限约束。[工具注册表](src/channel-api.js)、[真实客户端验收](IM-CONNECT-PARITY.md)。

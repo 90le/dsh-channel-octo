@@ -21,6 +21,8 @@
 
 ## 当前状态
 
+**1.0.0**：完成 Wave 1–3 架构模块化重构、版本升级与运维工作台整合。三个单体文件拆分为 DAG 零循环子模块（`src/channel-api/`、`src/worker/`、`src/store/`），顶层 `src/channel-api.js`、`src/worker.js`、`src/store.js` 保留向后兼容导出门面。新增并整合：进度卡 WAF 403 弹性降级、工具标签/脱敏摘要与重复帧去重；上下文预算快照（`buildTurnSnapshot`）；实时 `/status`、`/rules`、`/tools`、`/model` 命令；默认关闭的 `autoTranscribeVoice`；严格钳制并隔离会话的 `channelOverrides`；版本化 `migrations.js`（`schema_version` / `migration_history`）；`eco-cli` 工作台、`proactive-push`、`doctor`、`review-queue` 与 `CLOSE_DEADLINE_MS = 4000` 优雅关闭。验证状态：`node --test test/architecture-dag.test.js` 通过（1/1，0 循环依赖）；完整 `npm test` 通过（`tests 2051 | pass 2042 | fail 0 | skipped 9`）。
+
 [0.26.17](https://github.com/90le/dsh-channel-octo/releases/tag/v0.26.17)：正式 Octo 的附件上传、下载使用内置域名；自建服务沿用现有自定义来源，显式列表（含空列表）分别保留。附件域名被拒绝时显示具体环节，不记录临时签名地址。108 项定向检查通过，包含无自定义域名的文件发送与下载模拟；按用户要求只发布插件，留待手动安装及真实环境验收。
 
 已发布 [0.26.16](https://github.com/90le/dsh-channel-octo/releases/tag/v0.26.16)，源码 `07921c7`，包 SHA-256 `617c4e8c9946db3ec645b3ad8ef1278a8f57711635e6ea16bf3f95b613d0e7ec`：未配置 `hostPermissions` 时开放当前 DSH 提供的权限预设；显式配置的列表（含空列表）继续限制选项。新 Bot 默认仍为仅文字，升级不更改已有 Bot 的权限和工具范围。49 项定向检查通过，发布包 65 个文件与源码提交一致。按用户要求未在设备上安装，用户手动验收待完成。
