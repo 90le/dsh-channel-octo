@@ -121,17 +121,44 @@ const accountErrors = {
   eco_unavailable: 503, doctor_unavailable: 503, reviews_unavailable: 503, upgrade_check_unavailable: 503,
 }
 
+function hostRequestRejection(ctx, req, peer) {
+  const connection = ctx.get('connection')
+  // DSH 0.2.x exposes connection.requestRejection(req).
+  if (typeof connection?.requestRejection === 'function') return connection.requestRejection(req)
+  // DSH 0.3.x exposes connection.admit(request) and passes the authorized peer to route handlers.
+  if (typeof connection?.admit === 'function') {
+    const protocol = ctx.webServer?.protocol ?? (req.socket?.encrypted ? 'https:' : 'http:')
+    const host = typeof req.headers?.host === 'string' && req.headers.host ? req.headers.host : 'localhost'
+    let url
+    try { url = new URL(req.url ?? '/', `${protocol}//${host}`).href } catch { return 403 }
+    const admission = connection.admit({
+      headers: req.headers ?? {},
+      method: req.method ?? 'GET',
+      url,
+      transport: 'http',
+      socket: req.socket,
+    })
+    if (!admission || typeof admission !== 'object') return 503
+    if ('rejection' in admission) return admission.rejection ?? 401
+    if (admission.peer?.principal?.kind && admission.peer.principal.kind !== 'owner') return 403
+    return undefined
+  }
+  if (peer && typeof peer === 'object' && peer.principal) {
+    return peer.principal.kind === 'owner' ? undefined : 403
+  }
+  return 503
+}
+
 export function registerWeb(ctx, accounts) {
-  return ctx.webServer.register({ kind: 'prefix', path, handler: async (req, res) => {
+  return ctx.webServer.register({ kind: 'prefix', path, handler: async (req, res, peer) => {
     const send = (status, payload) => {
       res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' })
       res.end(JSON.stringify(payload))
     }
     try {
-      const connection = ctx.get('connection')
-      if (typeof connection?.requestRejection !== 'function') return send(503, { error: 'auth_unavailable' })
-      const rejected = connection.requestRejection(req)
-      if (rejected !== undefined) return send(rejected, { error: 'authentication_required' })
+      const rejected = hostRequestRejection(ctx, req, peer)
+      if (rejected === 503) return send(503, { error: 'auth_unavailable' })
+      if (rejected !== undefined) return send(rejected, { error: rejected === 403 ? 'forbidden' : 'authentication_required' })
       const target = new URL(req.url ?? '/', 'http://localhost').pathname
       if (req.method === 'GET' && target === path) {
         await accounts.reconcileSessions?.()
@@ -235,10 +262,7 @@ export function registerWeb(ctx, accounts) {
           const disconnected = () => { if (!res.writableEnded) controller.abort() }
           res.once?.('close', disconnected)
           if (res.destroyed) disconnected()
-          const rejection = () => {
-            const current = ctx.get('connection')
-            return typeof current?.requestRejection === 'function' ? current.requestRejection(req) : 503
-          }
+          const rejection = () => hostRequestRejection(ctx, req, peer)
           const authorized = () => !controller.signal.aborted && rejection() === undefined
           try {
             const result = await accounts.manageWebhooks(match[1], input, controller.signal, authorized)

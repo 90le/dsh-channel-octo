@@ -332,3 +332,63 @@ test('doctor-view, review-view, and eco-view render cleanly and enforce safe act
   assert.equal(accountFields({}).autoTranscribeVoice, false)
   assert.equal(accountFields({ autoTranscribeVoice: true }).autoTranscribeVoice, true)
 })
+
+test('registerWeb supports DSH 0.3.x connection.admit and handler peer fallback (fail-closed)', async () => {
+  const invoke = async (ctx, url, headers = {}, peer = undefined) => {
+    let handler
+    const fullCtx = {
+      ...ctx,
+      webServer: {
+        protocol: 'http:',
+        register(entry) { handler = entry.handler; return () => {} },
+      },
+    }
+    registerWeb(fullCtx, {
+      overview: () => ({ accounts: [] }),
+      reconcileSessions: async () => {},
+      refreshNavigation: () => {},
+    })
+    let status, responseHeaders, payload = ''
+    const req = { method: 'GET', url, headers: { host: '127.0.0.1:3080', ...headers }, socket: {} }
+    const res = {
+      writeHead(code, hdrs) { status = code; responseHeaders = hdrs },
+      end(chunk) { if (chunk) payload += String(chunk) },
+    }
+    await handler(req, res, peer)
+    return { status, headers: responseHeaders, text: payload }
+  }
+
+  // connection.admit returning owner peer allows overview & view module
+  const admitOwner = { get: name => name === 'connection' ? { admit: () => ({ peer: { principal: { kind: 'owner' } } }) } : undefined }
+  const okOverview = await invoke(admitOwner, '/api/dsh-channel-octo')
+  assert.equal(okOverview.status, 200)
+  assert.equal(okOverview.headers['Cache-Control'], 'no-store')
+  const okView = await invoke(admitOwner, '/api/dsh-channel-octo/account-view.js')
+  assert.equal(okView.status, 200)
+  assert.match(okView.headers['Content-Type'], /application\/javascript/)
+
+  // connection.admit rejections and non-owner peer
+  const admit401 = { get: name => name === 'connection' ? { admit: () => ({ rejection: 401 }) } : undefined }
+  assert.deepEqual(JSON.parse((await invoke(admit401, '/api/dsh-channel-octo')).text), { error: 'authentication_required' })
+  assert.equal((await invoke(admit401, '/api/dsh-channel-octo')).status, 401)
+
+  const admit403 = { get: name => name === 'connection' ? { admit: () => ({ rejection: 403 }) } : undefined }
+  const denied403 = await invoke(admit403, '/api/dsh-channel-octo')
+  assert.equal(denied403.status, 403)
+  assert.deepEqual(JSON.parse(denied403.text), { error: 'forbidden' })
+
+  const admitGuest = { get: name => name === 'connection' ? { admit: () => ({ peer: { principal: { kind: 'guest' } } }) } : undefined }
+  const deniedGuest = await invoke(admitGuest, '/api/dsh-channel-octo')
+  assert.equal(deniedGuest.status, 403)
+  assert.deepEqual(JSON.parse(deniedGuest.text), { error: 'forbidden' })
+
+  // peer fallback when connection service has no auth method
+  const noConn = { get: () => undefined }
+  assert.equal((await invoke(noConn, '/api/dsh-channel-octo', {}, { principal: { kind: 'owner' } })).status, 200)
+  assert.equal((await invoke(noConn, '/api/dsh-channel-octo', {}, { principal: { kind: 'guest' } })).status, 403)
+
+  // fail closed when neither connection auth method nor peer exists
+  const unavail = await invoke(noConn, '/api/dsh-channel-octo')
+  assert.equal(unavail.status, 503)
+  assert.deepEqual(JSON.parse(unavail.text), { error: 'auth_unavailable' })
+})

@@ -39,7 +39,7 @@ Managed per bound workspace in `src/workspace-instructions.js` with disk-version
 
 All routes under `/api/dsh-channel-octo/*` enforce:
 
-1. `connection.requestRejection(req)` (host authentication)
+1. Host authentication — supports both DSH `0.2.x` (`connection.requestRejection(req)`) and DSH `0.3.x` (`connection.admit(request)` / `webserver/authorize` owner `peer`), failing closed with `503` if unavailable
 2. `trustedEditor` header + `Sec-Fetch-Site` check on mutations and sensitive reads
 3. `Cache-Control: no-store` on all responses
 4. Secret redaction (`redactSecrets`) — Bot tokens are never echoed, exported, or passed to models
