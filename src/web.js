@@ -2,6 +2,8 @@ import { createHash, randomUUID } from 'node:crypto'
 import { lstatSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { resolveConfig } from './config.js'
+import { detectOctoCli, generateEcoAgentsSnippet, generateEcoSkillSnippet } from './eco-cli.js'
+import { redactSecrets } from './review-queue.js'
 import { webhookErrors } from './webhook-admin.js'
 
 const path = '/api/dsh-channel-octo'
@@ -10,15 +12,28 @@ const editor = readFileSync(new URL('./account-editor.js', import.meta.url), 'ut
 const view = readFileSync(new URL('./account-view.js', import.meta.url), 'utf8')
 const webhookView = readFileSync(new URL('./webhook-view.js', import.meta.url), 'utf8')
 const webhookChatView = readFileSync(new URL('./webhook-chat-view.js', import.meta.url), 'utf8')
-const uiVersion = createHash('sha256').update(assistantView).update(editor).update(view).update(webhookView).update(webhookChatView).digest('hex').slice(0, 16)
+const doctorView = readFileSync(new URL('./doctor-view.js', import.meta.url), 'utf8')
+const reviewView = readFileSync(new URL('./review-view.js', import.meta.url), 'utf8')
+const ecoView = readFileSync(new URL('./eco-view.js', import.meta.url), 'utf8')
+const uiVersion = createHash('sha256')
+  .update(assistantView).update(editor).update(view)
+  .update(webhookView).update(webhookChatView)
+  .update(doctorView).update(reviewView).update(ecoView)
+  .digest('hex').slice(0, 16)
 const modules = new Map([[path + '/assistant-view.js', assistantView],
   [path + '/account-editor.js', editor.replace('./assistant-view.js', './assistant-view.js?v=' + uiVersion)],
   [path + '/webhook-chat-view.js', webhookChatView],
   [path + '/webhook-view.js', webhookView.replace('./webhook-chat-view.js', './webhook-chat-view.js?v=' + uiVersion)],
+  [path + '/doctor-view.js', doctorView],
+  [path + '/review-view.js', reviewView],
+  [path + '/eco-view.js', ecoView],
   [path + '/account-view.js', view.replace('./account-editor.js', './account-editor.js?v=' + uiVersion)
-    .replace('./webhook-view.js', './webhook-view.js?v=' + uiVersion)]])
+    .replace('./webhook-view.js', './webhook-view.js?v=' + uiVersion)
+    .replace('./doctor-view.js', './doctor-view.js?v=' + uiVersion)
+    .replace('./review-view.js', './review-view.js?v=' + uiVersion)]])
 const editable = ['senderPolicy', 'channelPolicy', 'mentionPolicy', 'threadRuleMode',
-  'allowedUids', 'allowedGroupIds', 'allowedThreadIds', 'progress', 'timeoutMs', 'maxConcurrentTurns']
+  'allowedUids', 'allowedGroupIds', 'allowedThreadIds', 'progress', 'timeoutMs', 'maxConcurrentTurns',
+  'autoTranscribeVoice', 'channelOverrides', 'proactiveRoutes']
 
 function overrides(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)
@@ -73,6 +88,7 @@ export function channelView(config) {
     mentionPolicy, threadRuleMode, progress, timeoutMs, maxConcurrentTurns, allowed, groups, threads } = config
   return { botUid, spaceId, ...(config.botKind === 'app' && { botKind: 'app' }), apiBase, cwd, transport, senderPolicy, channelPolicy,
     mentionPolicy, threadRuleMode, progress, timeoutMs, maxConcurrentTurns,
+    ...(config.autoTranscribeVoice !== undefined && { autoTranscribeVoice: config.autoTranscribeVoice === true }),
     allowedUids: [...allowed], allowedGroupIds: [...groups], allowedThreadIds: [...threads] }
 }
 
@@ -100,6 +116,9 @@ const accountErrors = {
   invalid_bot_commands: 400, bot_commands_failed: 502,
   invalid_server: 400,
   app_bot_operation_unavailable: 400,
+  review_not_found: 404, invalid_review_action: 400, invalid_review_seq: 400, requeue_refused: 409,
+  invalid_config_object: 400, invalid_import_payload: 400,
+  eco_unavailable: 503, doctor_unavailable: 503, reviews_unavailable: 503, upgrade_check_unavailable: 503,
 }
 
 export function registerWeb(ctx, accounts) {
@@ -128,6 +147,26 @@ export function registerWeb(ctx, accounts) {
       const assistant = /^\/api\/dsh-channel-octo\/assistants\/(legacy|[a-f0-9-]{36})$/.exec(target)
       const instructions = /^\/api\/dsh-channel-octo\/assistants\/(legacy|[a-f0-9-]{36})\/instructions(?:\/(AGENTS\.md|SOUL\.md))?$/.exec(target)
       const trustedEditor = req.headers['x-dsh-octo-client'] === '1' && !['cross-site', 'same-site'].includes(req.headers['sec-fetch-site'])
+      if (req.method === 'GET' && target === path + '/eco/cli-status') {
+        if (!trustedEditor) return send(403, { error: 'forbidden' })
+        const result = typeof accounts.ecoCliStatus === 'function' ? await accounts.ecoCliStatus() : detectOctoCli()
+        return send(200, redactSecrets(result))
+      }
+      if (req.method === 'GET' && target === path + '/config/export') {
+        if (!trustedEditor) return send(403, { error: 'forbidden' })
+        if (typeof accounts.exportConfig !== 'function') return send(503, { error: 'accounts_unavailable' })
+        return send(200, redactSecrets(await accounts.exportConfig()))
+      }
+      const reviewsGet = /^\/api\/dsh-channel-octo\/accounts\/(legacy|[a-f0-9-]{36})\/reviews$/.exec(target)
+      if (req.method === 'GET' && reviewsGet) {
+        if (!trustedEditor) return send(403, { error: 'forbidden' })
+        if (typeof accounts.listReviews !== 'function') return send(503, { error: 'reviews_unavailable' })
+        try { return send(200, redactSecrets(await accounts.listReviews(reviewsGet[1]))) }
+        catch (error) {
+          const code = Object.hasOwn(accountErrors, error?.message) ? error.message : 'reviews_unavailable'
+          return send(accountErrors[code], { error: code })
+        }
+      }
       if (req.method === 'GET' && instructions && !instructions[2]) {
         if (!trustedEditor) return send(403, { error: 'forbidden' })
         try { return send(200, accounts.workspaceInstructions(instructions[1])) }
@@ -162,7 +201,35 @@ export function registerWeb(ctx, accounts) {
         if (req.method === 'POST' && target === path + '/accounts/verify') {
           return send(200, await accounts.verify(input?.token, input?.accountId))
         }
-        const match = /^\/api\/dsh-channel-octo\/accounts\/(legacy|[a-f0-9-]{36})(?:\/(settings|state|diagnose|reconnect|remove|commands|webhooks))?$/.exec(target)
+        if (req.method === 'POST' && target === path + '/eco/skill-snippet') {
+          const kind = input?.kind === 'agents' ? 'agents' : 'skill'
+          const includeDomains = Array.isArray(input?.includeDomains) ? input.includeDomains.filter(item => typeof item === 'string') : undefined
+          if (typeof accounts.ecoSkillSnippet === 'function') {
+            const out = await accounts.ecoSkillSnippet(input?.accountId, kind, { includeDomains })
+            return send(200, redactSecrets(typeof out === 'string' ? { kind, snippet: out } : { kind, ...out }))
+          }
+          const status = typeof accounts.ecoCliStatus === 'function' ? await accounts.ecoCliStatus() : detectOctoCli()
+          const snippet = kind === 'agents'
+            ? generateEcoAgentsSnippet({ ...status, includeDomains })
+            : generateEcoSkillSnippet({ ...status, includeDomains })
+          return send(200, { kind, snippet })
+        }
+        if (req.method === 'POST' && target === path + '/config/import') {
+          if (typeof accounts.importConfig !== 'function') return send(503, { error: 'accounts_unavailable' })
+          return send(200, redactSecrets(await accounts.importConfig(input)))
+        }
+        if (req.method === 'POST' && target === path + '/upgrade-check') {
+          if (typeof accounts.upgradeCheck !== 'function') return send(503, { error: 'upgrade_check_unavailable' })
+          return send(200, redactSecrets(await accounts.upgradeCheck()))
+        }
+        const reviewAction = /^\/api\/dsh-channel-octo\/accounts\/(legacy|[a-f0-9-]{36})\/reviews\/([1-9]\d{0,15})$/.exec(target)
+        if (req.method === 'POST' && reviewAction) {
+          if (typeof accounts.disposeReview !== 'function') return send(503, { error: 'reviews_unavailable' })
+          const action = input?.action
+          if (!['archive', 'dismiss', 'requeue'].includes(action)) return send(400, { error: 'invalid_review_action' })
+          return send(200, redactSecrets(await accounts.disposeReview(reviewAction[1], Number(reviewAction[2]), action)))
+        }
+        const match = /^\/api\/dsh-channel-octo\/accounts\/(legacy|[a-f0-9-]{36})(?:\/(settings|state|diagnose|doctor|reconnect|remove|commands|webhooks))?$/.exec(target)
         if (req.method === 'POST' && match?.[2] === 'webhooks') {
           const controller = new AbortController()
           const disconnected = () => { if (!res.writableEnded) controller.abort() }
@@ -191,6 +258,10 @@ export function registerWeb(ctx, accounts) {
         }
         if (req.method === 'PUT' && match?.[2] === 'state') return send(200, await accounts.setEnabled(match[1], input))
         if (req.method === 'POST' && match?.[2] === 'diagnose') return send(200, await accounts.diagnose(match[1]))
+        if (req.method === 'POST' && match?.[2] === 'doctor') {
+          if (typeof accounts.doctor !== 'function') return send(503, { error: 'doctor_unavailable' })
+          return send(200, redactSecrets(await accounts.doctor(match[1])))
+        }
         if (req.method === 'POST' && match?.[2] === 'reconnect') return send(200, await accounts.reconnect(match[1], input))
         if (req.method === 'POST' && match?.[2] === 'remove') return send(200, await accounts.remove(match[1], input))
         if (req.method === 'POST' && match?.[2] === 'commands') return send(200, await accounts.updateBotCommands(match[1], input))

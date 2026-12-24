@@ -113,6 +113,8 @@ const copy = {
   commandsSafe: ['允许频道快捷命令', 'Allow channel shortcuts'],
   commandsHint: ['开启后可用 /help、/status、/new、/stop。私聊限已准入的 Bot 所有者或名单用户；群聊和子区仅 Bot 所有者可用。/stop 只停止当前频道正在处理的任务。此设置不转发其他插件命令；工具访问由“工具使用范围”和“权限策略”控制。', 'Enables /help, /status, /new and /stop. In DMs, only the admitted bot owner or allowlisted users can use them. In groups and topics, only the bot owner can use them. /stop stops only the current task in that conversation. This setting does not forward other plugins’ commands. Tool access is controlled by tool scope and permission.'],
   allowFiles: ['允许处理文件附件', 'Allow file attachments'],
+  autoTranscribeVoice: ['自动转写语音消息', 'Auto-transcribe voice messages'],
+  autoTranscribeVoiceNote: ['仅对 User Bot 生效。收到语音附件时自动尝试转写；失败或超限时自动回退，不阻塞消息。', 'User Bot only. Automatically attempts to transcribe incoming voice attachments; falls back gracefully on failure or oversize without blocking the message.'],
   filesNote: ['开启后可接收、读取和分析附件。只读权限下也可开启，不会因此允许创建、修改或删除工作区文件。发送已有文件仍需满足工具使用范围和文件交付规则。', 'Receive, read and analyze attachments. This also works with read-only permission and does not permit creating, modifying or deleting workspace files. Delivering existing files still requires tool access and file-delivery authorization.'],
   filesDisabledNote: ['关闭后，含附件的整条消息（包括配文）将不处理；纯文字消息不受影响。', 'When disabled, messages containing attachments, including their accompanying text, are skipped. Text-only messages are unaffected.'],
   appFilesNote: ['开启后可接收、读取和分析获准私聊中的附件。只读权限下也可开启，不会放开工作区写入权限；发送已有文件仍需满足工具使用范围和文件交付规则。', 'Receive, read and analyze attachments from admitted DMs, including with read-only permission. Workspace write access is unchanged; delivering existing files still requires tool access and file-delivery authorization.'],
@@ -156,6 +158,7 @@ export function accountFields(account) {
     dmCommands: account?.dmCommands === 'safe' ? 'safe' : 'off',
     groupCommands: account?.groupCommands === 'safe' ? 'safe' : 'off',
     allowFiles: account?.allowFiles === true,
+    autoTranscribeVoice: account?.autoTranscribeVoice === true,
     progressExpansion: ['list', 'all'].includes(account?.progressExpansion) ? account.progressExpansion : 'collapsed',
   }
 }
@@ -459,7 +462,9 @@ export function createAccountEditor(React, { Button, Input }) {
         hint('progressExpansionHint')),
       h('section', { className: 'dsho-account-section' },
         checkbox('allowFiles', 'allowFiles', id + '-files-help'),
-        hint(draft.allowFiles ? app ? 'appFilesNote' : 'filesNote' : 'filesDisabledNote', { id: id + '-files-help' })),
+        hint(draft.allowFiles ? app ? 'appFilesNote' : 'filesNote' : 'filesDisabledNote', { id: id + '-files-help' }),
+        !app && draft.allowFiles && checkbox('autoTranscribeVoice', 'autoTranscribeVoice', id + '-voice-help'),
+        !app && draft.allowFiles && hint('autoTranscribeVoiceNote', { id: id + '-voice-help' })),
       h('section', { className: 'dsho-account-section' },
         h('div', { className: 'dsho-account-settings' },
           select('dm-commands', 'dmCommands', commandItems, draft.dmCommands, dmCommands => update({ dmCommands })),

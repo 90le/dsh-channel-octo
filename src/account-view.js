@@ -1,4 +1,6 @@
 import { createAccountEditor } from './account-editor.js'
+import { createDoctorView } from './doctor-view.js'
+import { createReviewView } from './review-view.js'
 import { createWebhookView } from './webhook-view.js'
 
 const styles = `
@@ -210,6 +212,8 @@ export function createAccountView(React, primitives, { request, status, label })
   const Editor = createAccountEditor(React, primitives)
   const BotCommandMenu = createBotCommandMenu(React, primitives)
   const WebhookView = createWebhookView(React, primitives)
+  const DoctorView = createDoctorView(React, primitives)
+  const ReviewView = createReviewView(React, primitives)
   const talk = lang => key => Object.hasOwn(caption, key) ? caption[key][lang === 'zh' ? 0 : 1] : ''
   const send = (suffix, method, body) => request(suffix, {
     method, headers: { 'Content-Type': 'application/json', 'x-dsh-octo-client': '1' },
@@ -296,6 +300,11 @@ export function createAccountView(React, primitives, { request, status, label })
         : h(Editor, {
           account, request, canManage: data.canManage,
           management: h(React.Fragment, null,
+              account && h(DoctorView, { accountId: account.id, accountLabel: account.label, lang, busy, disabled: !data.canManage,
+                perform: () => send(endpoint(account.id) + '/doctor', 'POST', {}) }),
+              account && h(ReviewView, { accountId: account.id, accountLabel: account.label, lang, busy, disabled: !data.canManage,
+                load: () => request(endpoint(account.id) + '/reviews', { method: 'GET', headers: { 'x-dsh-octo-client': '1' } }),
+                dispose: (seq, action) => send(endpoint(account.id) + '/reviews/' + seq, 'POST', { action }) }),
               account && account.botKind !== 'app' && h(BotCommandMenu, { lang, busy, disabled: !data.canManage || !account.config,
                 perform: action => perform('POST', endpoint(account.id) + '/commands', { action, revision: revision.current }) }),
               account && account.botKind !== 'app' && h(WebhookView, { accountId: account.id, accountLabel: account.label, lang, busy, disabled: !data.canManage || !account.config,

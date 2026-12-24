@@ -835,18 +835,18 @@ window.__ModuleLoader__.load({
         useEffect(() => {
           let stopped = false
           setFailed(false)
-          const url = new URL(path + '/assistant-view.js', document.baseURI)
+          const url = new URL(path + '/eco-view.js', document.baseURI)
           if (version) url.searchParams.set('v', version)
           if (attempt) url.searchParams.set('retry', attempt)
           import(url.href).then(module => {
-            if (!stopped) setView(() => module.createCliGuide(React, primitives))
+            if (!stopped) setView(() => module.createEcoView(React, primitives))
           }).catch(() => { if (!stopped) setFailed(true) })
           return () => { stopped = true }
         }, [version, attempt])
         if (failed) return h('div', { className: 'dsho-panel' },
-          h('p', { role: 'alert', className: 'dsho-muted' }, '安装指南加载失败，请重试。'),
+          h('p', { role: 'alert', className: 'dsho-muted' }, '生态工作台加载失败，请重试。'),
           h(Button, { type: 'button', size: 'sm', variant: 'outline', onClick: () => retry(value => value + 1) }, '重新加载'))
-        return View ? h(View) : hint('正在加载安装指南…')
+        return View ? h(View, { request: api, lang: locale()?.startsWith?.('zh') ? 'zh' : 'en' }) : hint('正在加载生态工作台…')
       }
 
       function ServerSettings({ data, t }) {
