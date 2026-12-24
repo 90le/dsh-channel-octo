@@ -965,6 +965,10 @@ window.__ModuleLoader__.load({
           publish: replaceSnapshot,
           refresh,
           openChannels,
+          openSession: async id => {
+            ctx.get?.('layout')?.selectPanel?.(null)
+            await openSession(id)
+          },
         }) : h('div', { style: { padding: 24 } }, hint(t('loading')))
       }
 

@@ -14,6 +14,7 @@
 - `v1.7.0`：**模块化瘦身与基准门禁**（抽离纯叶子 `src/card-schema.js` 供 `octo-cards.js` 与 `display-card.js` 共享；重构 `src/web.js` 声明式 `guardedGets` 路由表与统一 `replyError`；新增 `scripts/bench.mjs` / `npm run bench` 性能基准脚本）。
 - `v1.8.0`：**自动化与富媒体闭环**（新增纯叶子 `src/eco-cards.js` 将 `octo-cli` JSON 结果自动转换为脱敏 DISPLAY 卡片；新增 `src/handoff-summary.js` 支持 `/new` 前可选交接摘要且严格脱敏；`src/outbound-text.js` 新增 `composeRichMediaPlan` 智能图文混排决策）。
 - `v1.9.0`：**实时群聊/子区发现与配置页 100× 重设计**（新增 `OctoClient.listJoinedChannels()` 与 `GET /accounts/:id/channels` 实时拉取 Bot 已加入群聊与子区名称并带 30s 缓存；全面重做 `overrides-view.js` 支持添加/编辑多个群定制 + 搜索筛选点击选择 + 真实模型/预设下拉 + 保存并继续添加；`account-editor.js` 新增 3 步添加向导条并收敛重复面板；`account-view.js` 升级Bot卡片化列表；`proactive-view.js` 支持一键拉取 Bot 群聊）。
+- `v2.0.0`：**日常效率与 DSH 0.3.x 契约收官**（确认并固化进度卡文案 `running: '正在处理'`；工作台新增「最近活跃会话」一键跳转对话与「聊天快捷命令速查」一键复制；`client.js` 注入 `openSession`；新增 `test/v20-host-contract.test.js` 固化 DSH `0.3.x` 核心契约快照）。
 
 ---
 

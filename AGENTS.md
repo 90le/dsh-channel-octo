@@ -1,6 +1,6 @@
 # AGENTS.md — DSH Channel Octo
 
-> Single source of truth for AI coding agents and human developers working on `dsh-channel-octo` (`v1.9.0`).
+> Single source of truth for AI coding agents and human developers working on `dsh-channel-octo` (`v2.0.0`).
 
 ## Mission & Positioning
 

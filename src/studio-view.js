@@ -111,7 +111,28 @@ const dict = {
   serverSaved: ['服务地址已保存。', 'Server endpoint saved.'],
   online: ['在线', 'Online'],
   offline: ['未在线', 'Offline'],
+  refresh: ['刷新', 'Refresh'],
+  recentTitle: ['最近活跃会话', 'Recent conversations'],
+  recentSub: ['点击即可直接打开对应对话继续协作。', 'Click any conversation to jump straight into it.'],
+  recentEmpty: ['还没有 Octo 会话，给机器人发一条消息后会显示在这里。', 'No conversations yet. Send your bot a message to see it here.'],
+  openChat: ['打开对话', 'Open'],
+  dm: ['私聊', 'DM'],
+  group: ['群聊', 'Group'],
+  topic: ['子区', 'Topic'],
+  cmdTitle: ['聊天快捷命令速查（点击复制）', 'Chat slash commands (click to copy)'],
+  cmdCopied: ['已复制命令：{cmd}', 'Copied: {cmd}'],
 }
+
+const SLASH_CHEATSHEET = Object.freeze([
+  ['/help', '查看可用命令帮助', 'Show available commands'],
+  ['/status', '查看机器人状态、模型与队列', 'Show bot health, model & queue'],
+  ['/new', '开启全新对话（保留历史）', 'Start a fresh session'],
+  ['/stop', '立即停止当前正在处理的任务', 'Stop the running task'],
+  ['/compact', '压缩当前对话上下文', 'Compact conversation context'],
+  ['/rules', '查看当前群/子区生效的规则', 'Show active channel rules'],
+  ['/tools', '查看当前权限下可用的工具数', 'List available tool access'],
+  ['/model', '查看或临时切换当前频道模型', 'View or switch channel model'],
+])
 
 const TIMEOUT_UNITS = { seconds: 1000, minutes: 60_000, hours: 3_600_000, days: 86_400_000 }
 
@@ -317,13 +338,14 @@ export function createStudioView(React, primitives, deps = {}) {
         Notice(React, notice)))
   }
 
-  return function StudioView({ data = {}, lang = 'zh', request, publish, refresh, openChannels, initialTab = 'overview', onTabChange }) {
+  return function StudioView({ data = {}, lang = 'zh', request, publish, refresh, openChannels, openSession, initialTab = 'overview', onTabChange }) {
     const tr = makeTr(dict, lang)
     const [tab, setTabState] = useState(initialTab)
     const [selectedId, setSelectedId] = useState('')
     const [ecoStatus, setEcoStatus] = useState(null)
     const [accountOptions, setAccountOptions] = useState(null)
     const [checklistOpen, setChecklistOpen] = useState(false)
+    const [cmdNotice, setCmdNotice] = useState(null)
 
     const setTab = next => { setTabState(next); onTabChange?.(next) }
     const accounts = data.accounts ?? []
@@ -377,6 +399,7 @@ export function createStudioView(React, primitives, deps = {}) {
               h('p', null, tr('subtitle')))),
           h('div', { className: 'dsho-studio-hero-actions' },
             botSelector,
+            refresh && h(Button, { type: 'button', variant: 'outline', size: 'sm', onClick: () => refresh() }, tr('refresh')),
             openChannels && h(Button, { type: 'button', variant: 'outline', size: 'sm', onClick: openChannels }, tr('openChannels')))),
 
         h('nav', { className: 'dsho-studio-nav', role: 'tablist', 'aria-label': tr('navLabel') },
@@ -448,7 +471,43 @@ export function createStudioView(React, primitives, deps = {}) {
               h(Button, { type: 'button', size: 'sm', variant: 'primary', onClick: () => setTab('bots') }, tr('qAddBot')),
               h(Button, { type: 'button', size: 'sm', variant: 'outline', onClick: () => setTab('proactive') }, tr('qPush')),
               h(Button, { type: 'button', size: 'sm', variant: 'outline', onClick: () => setTab('eco') }, tr('qEco')),
-              h(Button, { type: 'button', size: 'sm', variant: 'outline', onClick: () => setTab('ops') }, tr('qDoctor'))))),
+              h(Button, { type: 'button', size: 'sm', variant: 'outline', onClick: () => setTab('ops') }, tr('qDoctor')))),
+
+          h('section', { className: 'dsho-card dsho-panel' },
+            SectionHeader(React, { title: tr('recentTitle'), subtitle: tr('recentSub') }),
+            (data.conversations ?? []).length === 0
+              ? h('p', { className: 'dsho-muted' }, tr('recentEmpty'))
+              : h('ul', { className: 'dsho-account-items' }, ...(data.conversations ?? []).slice(0, 6).map(conv => {
+                  const typeLbl = Number(conv.type) === 1 ? tr('dm') : Number(conv.type) === 5 ? tr('topic') : tr('group')
+                  const title = conv.name || conv.groupName || conv.address || conv.id
+                  return h('li', { key: conv.id, className: 'dsho-override-card' },
+                    h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flex: '1 1 200px' } },
+                      h('span', { className: 'dsho-pill' }, typeLbl),
+                      h('strong', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, title),
+                      conv.state && h('span', { className: 'dsho-pill' }, conv.state)),
+                    openSession && h(Button, {
+                      type: 'button',
+                      size: 'sm',
+                      variant: 'outline',
+                      onClick: () => openSession(conv.id),
+                    }, tr('openChat')))
+                }))),
+
+          h('details', { className: 'dsho-card' },
+            h('summary', { style: { cursor: 'pointer', fontWeight: 600, fontSize: 13 } }, tr('cmdTitle')),
+            h('div', { className: 'dsho-cap-grid', style: { marginTop: 12 } }, ...SLASH_CHEATSHEET.map(([cmd, zh, en]) =>
+              h('button', {
+                key: cmd,
+                type: 'button',
+                className: 'dsho-picker-item',
+                onClick: async () => {
+                  try { await navigator.clipboard?.writeText(cmd) } catch {}
+                  setCmdNotice({ error: false, text: tr('cmdCopied').replace('{cmd}', cmd) })
+                },
+              },
+              h('strong', null, cmd),
+              h('span', null, lang === 'zh' ? zh : en)))),
+            cmdNotice && h('div', { style: { marginTop: 8 } }, Notice(React, cmdNotice)))),
 
         tab === 'bots' && h('div', { className: 'dsho-panel', style: { gap: 16 } },
           h(AccountView, { data, lang, publish, refresh, current, choose: setSelectedId }),
