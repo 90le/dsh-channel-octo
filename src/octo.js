@@ -724,5 +724,7 @@ export function admit(event, config) {
     ...(command.command === 'stop' && Number.isSafeInteger(message.timestamp) && message.timestamp > 0
       && { stopSentAt: message.timestamp }),
     ...(messageSeq && { messageSeq }), ...(quoteId && { quoteId }),
-    ...(attachment && { attachment }), ...(attachments && { attachments }), ...(parts && { parts }), ...(command.kind === 'command' && { command: command.command }) }
+    ...(attachment && { attachment }), ...(attachments && { attachments }), ...(parts && { parts }),
+    ...(command.kind === 'command' && { command: command.command }),
+    ...(command.kind === 'command' && command.arg !== undefined && { commandArg: command.arg }) }
 }

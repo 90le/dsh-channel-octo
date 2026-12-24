@@ -3,6 +3,7 @@ import { isAbsolute, join } from 'node:path'
 import { statSync } from 'node:fs'
 import { ruleScope } from './rules.js'
 import { DEFAULT_REPLY_TIMEOUT_MS, UNLIMITED_REPLY_TIMEOUT } from './reply-timeout.js'
+import { validateChannelOverrides } from './channel-overrides.js'
 
 export const validUid = (s) => typeof s === 'string' && /^[A-Za-z0-9_.:@-]{1,128}$/.test(s)
 export const validBotIdentity = (config) => validUid(config?.botUid) && (config.botKind === 'app'
@@ -101,11 +102,16 @@ export function resolveConfig(config, env = process.env) {
     || (timeoutMs !== UNLIMITED_REPLY_TIMEOUT && (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1000))) {
     throw new Error('invalid_timeouts')
   }
+  const autoTranscribeVoice = config.autoTranscribeVoice ?? false
+  if (typeof autoTranscribeVoice !== 'boolean') throw new Error('invalid_auto_transcribe_voice')
+  const channelOverrides = validateChannelOverrides(config.channelOverrides)
+  const proactiveRoutes = config.proactiveRoutes ?? []
+  if (!Array.isArray(proactiveRoutes)) throw new Error('invalid_proactive_routes')
   return {
     apiBase, token, stateDir, waitSeconds, timeoutMs, cwd: config.cwd,
     ...identity, allowed: new Set(allowedUids), groups, threads, threadRuleMode,
     senderPolicy, channelPolicy, mentionPolicy, transport, progress, progressExpansion, toolScope, maxConcurrentTurns,
-    oboSendContract,
+    oboSendContract, autoTranscribeVoice, channelOverrides, proactiveRoutes,
     mediaDownloadOrigins: config.mediaDownloadOrigins, mediaUploadOrigins: config.mediaUploadOrigins,
     mediaMaxBytes: config.mediaMaxBytes, mediaTimeoutMs: config.mediaTimeoutMs,
   }

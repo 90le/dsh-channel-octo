@@ -1,5 +1,7 @@
-import { validProgressExpansion, validToolScope } from './config.js'
 import { UNLIMITED_REPLY_TIMEOUT } from './reply-timeout.js'
+
+const validProgressExpansion = value => ['collapsed', 'list', 'all'].includes(value)
+const validToolScope = scope => ['private', 'owner', 'admitted'].includes(scope)
 
 export const CHANNEL_OVERRIDE_KEYS = Object.freeze([
   'provider',

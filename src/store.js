@@ -2,6 +2,8 @@ import { randomUUID } from 'node:crypto'
 import { mkdirSync, lstatSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { CURRENT_SCHEMA_VERSION, BASE_SCHEMA_VERSION, readSqliteSchemaVersion } from './migrations.js'
+import { listReviewJobs, dismissReviewJob, archiveReviewJob, requeueReviewJob } from './review-queue.js'
 
 function isDecimalInt64(id) {
   return typeof id === 'string' && /^[1-9]\d{0,18}$/.test(id) && BigInt(id) <= 9223372036854775807n
@@ -119,7 +121,35 @@ export class Store {
         CREATE INDEX IF NOT EXISTS jobs_route_history ON jobs(channel_type, COALESCE(channel_id, sender), seq);
         CREATE INDEX IF NOT EXISTS jobs_route_order ON jobs(channel_type, COALESCE(channel_id,sender),route_order,seq)
           WHERE state IN ('queued','ready','running','sending');
+        CREATE TABLE IF NOT EXISTS schema_version (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          version TEXT NOT NULL,
+          applied_ms INTEGER NOT NULL,
+          previous_version TEXT
+        );
+        CREATE TABLE IF NOT EXISTS migration_history (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          from_version TEXT,
+          to_version TEXT NOT NULL,
+          applied_ms INTEGER NOT NULL,
+          status TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS channel_overrides (
+          channel_id TEXT PRIMARY KEY NOT NULL,
+          override_json TEXT NOT NULL,
+          updated_ms INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS proactive_routes (
+          route_id TEXT PRIMARY KEY NOT NULL,
+          channel_type INTEGER NOT NULL,
+          channel_id TEXT NOT NULL,
+          enabled INTEGER NOT NULL DEFAULT 1,
+          config_json TEXT NOT NULL DEFAULT '{}',
+          updated_ms INTEGER NOT NULL
+        );
       `)
+      this.db.prepare('INSERT OR IGNORE INTO schema_version (id, version, applied_ms, previous_version) VALUES (1, ?, ?, ?)')
+        .run(CURRENT_SCHEMA_VERSION, Date.now(), BASE_SCHEMA_VERSION)
       const routeColumns = new Set(this.db.prepare('PRAGMA table_info(inbox_routes)').all().map(row => row.name))
       for (const column of ['since_ms', 'directory_at', 'directory_all', 'prefix_until_seq', 'prefix_since_ms']) {
         if (!routeColumns.has(column)) this.db.exec(`ALTER TABLE inbox_routes ADD COLUMN ${column} INTEGER NOT NULL DEFAULT 0`)
@@ -148,8 +178,10 @@ export class Store {
       INSERT INTO jobs (message_id,event_id,sender,input,channel_type,channel_id,ambient,metadata,message_seq,route_order,received_ms) VALUES (?,?,?,?,?,?,?,?,?,?,unixepoch()*1000)
       ON CONFLICT(message_id) DO NOTHING
     `).run(m.messageId, eventId, m.sender, m.text, m.channelType ?? 1, m.channelId ?? m.sender, m.ambient ? 1 : 0,
-      m.attachment || m.attachments || m.parts || m.quoteId || m.command || m.cardAction || m.deferredForm || m.directoryRecovery ? JSON.stringify({
-        attachment: m.attachment, attachments: m.attachments, parts: m.parts, quoteId: m.quoteId, command: m.command, cardAction: m.cardAction,
+      m.attachment || m.attachments || m.parts || m.quoteId || m.command || m.commandArg !== undefined || m.cardAction || m.deferredForm || m.directoryRecovery ? JSON.stringify({
+        attachment: m.attachment, attachments: m.attachments, parts: m.parts, quoteId: m.quoteId, command: m.command,
+        ...(m.commandArg !== undefined && { commandArg: m.commandArg }),
+        cardAction: m.cardAction,
         deferredForm: m.deferredForm, directoryRecovery: m.directoryRecovery,
       }) : null, m.messageSeq ?? null, m.messageSeq ??
         (this.db.prepare('SELECT MAX(message_seq) AS n FROM jobs WHERE channel_type=? AND COALESCE(channel_id,sender)=?')
@@ -882,6 +914,80 @@ export class Store {
   }
   discard(seq, issue, state = 'ignored') {
     this.db.prepare("UPDATE jobs SET state=?, issue=?, input='', reply=NULL, metadata=NULL WHERE seq=?").run(state, issue, seq)
+  }
+  schemaVersion() {
+    return readSqliteSchemaVersion(this.db)
+  }
+  listReviewJobs(options) {
+    return listReviewJobs(this.db, options)
+  }
+  dismissReviewJob(seq, options) {
+    return dismissReviewJob(this.db, seq, options)
+  }
+  archiveReviewJob(seq, options) {
+    return archiveReviewJob(this.db, seq, options)
+  }
+  requeueReviewJob(seq) {
+    return requeueReviewJob(this.db, seq)
+  }
+  getChannelOverride(channelId) {
+    const row = this.db.prepare('SELECT override_json, updated_ms FROM channel_overrides WHERE channel_id=?').get(channelId)
+    if (!row) return null
+    try { return { channelId, override: JSON.parse(row.override_json), updatedMs: row.updated_ms } }
+    catch { return null }
+  }
+  setChannelOverride(channelId, override) {
+    const nowMs = Date.now()
+    this.db.prepare(`
+      INSERT INTO channel_overrides (channel_id, override_json, updated_ms) VALUES (?, ?, ?)
+      ON CONFLICT(channel_id) DO UPDATE SET override_json=excluded.override_json, updated_ms=excluded.updated_ms
+    `).run(channelId, JSON.stringify(override), nowMs)
+    return { channelId, override, updatedMs: nowMs }
+  }
+  deleteChannelOverride(channelId) {
+    return this.db.prepare('DELETE FROM channel_overrides WHERE channel_id=?').run(channelId).changes > 0
+  }
+  listChannelOverrides() {
+    const rows = this.db.prepare('SELECT channel_id, override_json, updated_ms FROM channel_overrides ORDER BY channel_id').all()
+    const out = {}
+    for (const row of rows) {
+      try { out[row.channel_id] = JSON.parse(row.override_json) } catch {}
+    }
+    return out
+  }
+  listProactiveRoutes() {
+    const rows = this.db.prepare('SELECT route_id, channel_type, channel_id, enabled, config_json, updated_ms FROM proactive_routes ORDER BY route_id').all()
+    return rows.map(row => {
+      let config = {}
+      try { config = JSON.parse(row.config_json) } catch {}
+      return {
+        routeId: row.route_id,
+        channel_type: row.channel_type,
+        channel_id: row.channel_id,
+        enabled: !!row.enabled,
+        ...config,
+        updatedMs: row.updated_ms,
+      }
+    })
+  }
+  upsertProactiveRoute(route) {
+    const routeId = `${route.channel_type}:${route.channel_id}`
+    const nowMs = Date.now()
+    const config = {
+      ...(route.label !== undefined && { label: route.label }),
+      ...(route.rateLimit !== undefined && { rateLimit: route.rateLimit }),
+      ...(route.quietHours !== undefined && { quietHours: route.quietHours }),
+    }
+    this.db.prepare(`
+      INSERT INTO proactive_routes (route_id, channel_type, channel_id, enabled, config_json, updated_ms)
+      VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(route_id) DO UPDATE SET
+        enabled=excluded.enabled, config_json=excluded.config_json, updated_ms=excluded.updated_ms
+    `).run(routeId, route.channel_type, route.channel_id, route.enabled === false ? 0 : 1, JSON.stringify(config), nowMs)
+    return { routeId, channel_type: route.channel_type, channel_id: route.channel_id, enabled: route.enabled !== false, ...config, updatedMs: nowMs }
+  }
+  deleteProactiveRoute(routeId) {
+    return this.db.prepare('DELETE FROM proactive_routes WHERE route_id=?').run(routeId).changes > 0
   }
   close() { try { this.db?.close() } finally { this.lease.close() } }
 }
