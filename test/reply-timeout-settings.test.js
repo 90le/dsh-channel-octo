@@ -78,6 +78,7 @@ function settingsUi(timeoutMs) {
   let data = { accounts: [{ id: 'legacy', config, revision: 'first' }] }
   const React = {
     useEffect() {},
+    useMemo: fn => fn(),
     useState(initial) {
       const key = index++
       if (!(key in values)) values[key] = typeof initial === 'function' ? initial() : initial

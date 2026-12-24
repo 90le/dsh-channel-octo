@@ -5,7 +5,7 @@
 import { isDeepStrictEqual, types } from 'node:util'
 import { apiErrorCode, OctoError } from './api-errors.js'
 import { validUid } from './config.js'
-import { channelSequence, decimalId } from './octo.js'
+import { channelSequence, decimalId } from './octo-primitives.js'
 import { ruleScope } from './rules.js'
 
 const PROFILE = '/v1/bot/card/profile'

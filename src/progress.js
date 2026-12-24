@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
-import { decimalId, OctoError } from './octo.js'
+import { decimalId } from './octo-primitives.js'
+import { OctoError } from './api-errors.js'
 import { ProgressTimeline } from './progress-timeline.js'
 import { safeProgressText, progressToolName } from './progress-events.js'
 

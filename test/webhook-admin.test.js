@@ -483,17 +483,22 @@ test('the authenticated account asset graph includes the versioned chat review m
 })
 
 test('account settings wiring sends current account/version and never publishes secret results to the shared snapshot', async () => {
-  const slots = [], requests = [], published = []
+  const slots = [], effects = [], requests = [], published = []
   let index = 0, refreshed = 0
   const React = {
-    useEffect() {}, useId: () => 'fixture',
+    Fragment: Symbol('Fragment'),
+    useEffect(fn) { effects.push(fn) }, useId: () => 'fixture',
     useState(initial) { const key = index++; if (!(key in slots)) slots[key] = initial; return [slots[key], next => { slots[key] = next }] },
     useRef(current) { const key = index++; return slots[key] ??= { current } },
     createElement: (type, props, ...children) => ({ type, props: props || {}, children: children.flat(Infinity) }),
   }
-  const nodes = node => node && typeof node === 'object' ? [node, ...node.children.flatMap(nodes)] : []
+  const nodes = node => node && typeof node === 'object'
+    ? [node, ...node.children.flatMap(nodes), ...(node.props?.management ? nodes(node.props.management) : [])] : []
   const View = createAccountView(React, { Button: 'button', Switch: 'switch' }, { status() {}, label() {},
-    request: async (url, options) => { requests.push({ url, options }); return { accountId: 'legacy', accountRevision: 'new-revision', secret: created(hook()), webhook: hook() } },
+    request: async (url, options) => {
+      if (url === '/account-options') return {}
+      requests.push({ url, options }); return { accountId: 'legacy', accountRevision: 'new-revision', secret: created(hook()), webhook: hook() }
+    },
   })
   const account = { id: 'legacy', label: 'Synthetic', config: {}, enabled: false }
   const props = { data: { accounts: [account], canManage: true, accountRevision: 'original' }, lang: 'en',
@@ -501,7 +506,12 @@ test('account settings wiring sends current account/version and never publishes 
   const render = () => { index = 0; return View(props) }
   nodes(render()).find(node => node.type === 'button' && node.children.includes('Settings')).props.onClick()
   const modal = nodes(render()).find(node => node.type?.name === 'Modal')
-  slots.length = 0; index = 0
+  slots.length = 0; effects.length = 0; index = 0
+  modal.type(modal.props)
+  slots[0].current = { open: true, showModal() {}, close() {} }
+  for (const effect of effects.splice(0)) effect()
+  await new Promise(resolve => setImmediate(resolve))
+  index = 0
   const tree = modal.type(modal.props)
   const widget = nodes(tree).find(node => node.type?.name === 'WebhookView')
   assert.ok(widget)

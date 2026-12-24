@@ -11,9 +11,9 @@
 
 import { isIP } from 'node:net'
 import { validUid } from './config.js'
-import { decimalId, OctoError } from './octo.js'
+import { decimalId } from './octo-primitives.js'
 import { ruleScope } from './rules.js'
-import { apiErrorCode } from './api-errors.js'
+import { apiErrorCode, OctoError } from './api-errors.js'
 
 const version = '1.5'
 const maxPayloadBytes = 24 * 1024
