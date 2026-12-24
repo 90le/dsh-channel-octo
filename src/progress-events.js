@@ -73,13 +73,57 @@ const countLabels = new Map([
   ['count', '返回数量'], ['total', '总数'], ['matched', '匹配数量'], ['updated', '更新数量'],
   ['created', '创建数量'], ['deleted', '删除数量'], ['succeeded', '成功数量'], ['failed', '失败数量'],
 ])
+const sensitiveFilename = /^(?:\.env(?:\..*)?|id_(?:rsa|ed25519|ecdsa)|credentials(?:\..*)?|.*\.(?:pem|key))$/i
+const absolutePath = /^(?:[A-Za-z]:[\\/]|\\\\|\/|~[\\/])/
+function safeFilename(value) {
+  if (typeof value !== 'string' || value.length > 4096 || /[\r\n\0]/.test(value)) return ''
+  const trimmed = value.trim()
+  if (!trimmed) return ''
+  if (absolutePath.test(trimmed)) {
+    const base = trimmed.split(/[\\/]/).at(-1)
+    if (!base || base === '.' || base === '..' || sensitiveFilename.test(base)) return ''
+    return safeProgressText(base, 80)
+  }
+  const normalized = trimmed.replaceAll('\\', '/').replace(/^\.\//, '')
+  const parts = normalized.split('/')
+  if (parts.some(part => !part || part === '..' || part === '.')) return ''
+  const base = parts.at(-1)
+  if (!base || sensitiveFilename.test(base)) return ''
+  return safeProgressText(normalized, 80)
+}
+function safeHttpStatus(value) {
+  for (const key of ['statusCode', 'httpStatus', 'http_status']) {
+    const code = value[key]
+    if (Number.isInteger(code) && code >= 100 && code <= 599) return code
+  }
+  return undefined
+}
 function structuredSummary(value) {
   if (!record(value)) return ''
   const fields = []
   if (typeof value.status === 'string' && statuses.has(value.status)) fields.push(`状态：${statuses.get(value.status)}`)
+  const http = safeHttpStatus(value)
+  if (http !== undefined) fields.push(`HTTP ${http}`)
   for (const [key, label] of countLabels) {
     if (Number.isSafeInteger(value[key]) && value[key] >= 0) fields.push(`${label}：${value[key]}`)
   }
+  for (const key of ['results', 'items', 'sources']) {
+    if (Array.isArray(value[key])) fields.push(`返回数量：${value[key].length}`)
+  }
+  return fields.join('；')
+}
+
+// Extracts only safe, non-sensitive parameter metadata (relative filename,
+// result count, HTTP status). Never exposes raw commands, secrets, or contents.
+export function safeParamSummary(value) {
+  if (!record(value)) return ''
+  const fields = []
+  for (const key of ['file_path', 'filePath', 'path', 'filename']) {
+    const name = safeFilename(value[key])
+    if (name) { fields.push(`文件：${name}`); break }
+  }
+  const structured = structuredSummary(value)
+  if (structured) fields.push(structured)
   return fields.join('；')
 }
 

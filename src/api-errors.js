@@ -78,6 +78,14 @@ export function officialApiErrorCode(error) {
   return classified.get(error)?.officialCode
 }
 
+// Distinguishes HTTP 403 with a non-official/HTML body (e.g. WAF block page)
+// from an official JSON business 403 (err.server.bot_api.*, err.shared.*).
+export function isWafBlocked(error) {
+  const entry = classified.get(error)
+  if (entry) return entry.status === 403 && !entry.officialCode
+  return error instanceof OctoError && error.status === 403
+}
+
 const maxErrorBytes = 16 * 1024
 const errorReadMs = 1000
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -152,6 +160,6 @@ export async function readApiError(response, signal) {
       error.apiCode = match.apiCode
     }
   } else cancel(response.body)
-  classified.set(error, { apiCode: error.apiCode, officialCode: error.officialCode })
+  classified.set(error, { status, apiCode: error.apiCode, officialCode: error.officialCode })
   return error
 }

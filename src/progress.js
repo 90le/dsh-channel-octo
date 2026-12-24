@@ -1,5 +1,6 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { decimalId, OctoError } from './octo.js'
+import { isWafBlocked } from './api-errors.js'
 import { ProgressTimeline } from './progress-timeline.js'
 import { safeProgressText, progressToolName } from './progress-events.js'
 
@@ -80,6 +81,14 @@ const toolLabels = new Map([
   ['octo_webhooks_test', '发送 Webhook 测试'], ['octo_messages_clear_card_revisions', '清理展示卡修订历史'],
   ['octo_messages_edit', '编辑消息'], ['octo_messages_mark_read', '标记已读'],
   ['octo_messages_edit_richtext', '编辑图文消息'], ['octo_messages_edit_display_card', '编辑展示卡片'],
+  ['octo_messages_send_richtext', '发送图文消息'],
+  ['octo_group_mention_preference', '更新群提及偏好'],
+  ['octo_groups_info_joined', '读取已加入群信息'],
+  ['octo_groups_members_joined', '查询已加入群成员'],
+  ['octo_registry_cards_discover', '查询注册卡片'],
+  ['octo_registry_card_send', '发送注册卡片'],
+  ['octo_registry_card_edit', '编辑注册卡片'],
+  ['octo_obo_send', '代用户发送消息'],
   ['octo_voice_transcribe', '转写语音'], ['octo_voice_context_read', '读取语音词汇'],
   ['octo_voice_context_update', '更新语音词汇'], ['octo_voice_context_delete', '清除语音词汇'],
   ['octo_display_card', '发送展示卡片'],
@@ -213,6 +222,7 @@ function waitFor(ms, signal) {
 }
 
 const mayRetry = status => !status || status === 429 || status >= 500
+const frameFingerprint = payload => createHash('sha256').update(JSON.stringify(payload)).digest('hex')
 
 export class Progress {
   #retryAt = 0
@@ -223,12 +233,13 @@ export class Progress {
     if (Date.now() < this.#retryAt) return { ok: false, status: 429 }
     try { return { ok: true, value: await fn() } } catch (error) {
       const status = error instanceof OctoError && Number.isInteger(error.status) ? error.status : 0
+      const waf = isWafBlocked(error)
       if (status === 429) {
         const delay = Number.isFinite(error.retryAfterMs) ? error.retryAfterMs : 0
         this.#retryAt = Math.max(this.#retryAt, Date.now() + Math.max(5000, delay))
       }
-      if (!signal.aborted) this.log(status ? 'progress_http_' + status : 'progress_unavailable')
-      return { ok: false, status }
+      if (!signal.aborted) this.log(waf ? 'progress_waf_403' : status ? 'progress_http_' + status : 'progress_unavailable')
+      return { ok: false, status, ...(waf ? { waf: true } : {}) }
     }
   }
 
@@ -241,7 +252,7 @@ export class Progress {
     const stats = { steps: 0, calls: 0, files: 0, active: 0, failed: 0, waiting: false, recent: new Map(), pending: new Set(), timeline: new ProgressTimeline() }
     let phase = 'queued', shown, closed = false, blocked = false, timer, flight, finishing, id, format, seq = 1
     let tryCard = mode === 'auto', probeAt = started, dueAt = started + initialDelay
-    let editAt, refreshAt, scheduledAt
+    let editAt, refreshAt, scheduledAt, lastFingerprint
     const active = () => !closed && !blocked && !signal.aborted
     const render = (state, detail, interrupted) => frame(format, reasoningId, state,
       Math.max(0, Math.floor((Date.now() - started) / 1000)), stats, detail, interrupted, expansion)
@@ -277,8 +288,32 @@ export class Progress {
       if (!active()) return
       if (id) {
         const snapshot = revision
-        const result = await request(() => this.api.editProgress(route, id, render(phase), ++seq, true, signal))
-        if (result.ok) { shown = snapshot }
+        const payload = render(phase)
+        const fingerprint = frameFingerprint(payload)
+        if (fingerprint === lastFingerprint) {
+          shown = snapshot
+          refreshAt = Date.now() + refreshInterval
+          dueAt = editDue()
+          return
+        }
+        const result = await request(() => this.api.editProgress(route, id, payload, ++seq, true, signal))
+        if (result.ok) {
+          shown = snapshot
+          lastFingerprint = fingerprint
+        } else if (result.waf) {
+          if (format === 'compact') {
+            format = 'display'
+            lastFingerprint = undefined
+            dueAt = Date.now()
+            return
+          }
+          id = undefined
+          tryCard = false
+          lastFingerprint = undefined
+          if (active()) await request(() => this.api.typing(route, signal))
+          dueAt = Date.now() + (this.#retryAt > Date.now() ? 0 : typingInterval)
+          return
+        }
         refreshAt = mayRetry(result.status) ? Date.now() + refreshInterval : Infinity
         editAt = result.ok || result.status === 429 ? Date.now() + editInterval : refreshAt
         // Keep the latest stage pending if a newer one arrived during this request.
@@ -293,18 +328,20 @@ export class Progress {
       }
       if (active() && tryCard && format) {
         const snapshot = revision
-        const result = await request(() => this.api.progressCard(route, render(phase), signal))
+        const payload = render(phase)
+        const result = await request(() => this.api.progressCard(route, payload, signal))
         if (result.ok && result.value) {
           id = result.value
           shown = snapshot
+          lastFingerprint = frameFingerprint(payload)
           editAt = Date.now() + editInterval
           refreshAt = Date.now() + refreshInterval
           dueAt = editDue()
           return
         }
-        // A definitive validation rejection did not create a message. Retain a
-        // useful card on older servers without retrying an uncertain delivery.
-        if (result.status === 400 && format === 'compact') {
+        // A definitive validation rejection or WAF 403 did not create a message.
+        // Fall back compact -> display without retrying an uncertain delivery.
+        if ((result.status === 400 || result.waf) && format === 'compact') {
           format = 'display'
           dueAt = Date.now()
           return
