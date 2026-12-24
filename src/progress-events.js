@@ -222,6 +222,15 @@ export function createProgressEvents() {
         calls.delete(id)
         return { kind: 'tool-end', id, ...resultFor(data, name) }
       }
+      if (event.type === 'plan/mode') {
+        return { kind: 'note', text: data.active === true ? '已进入规划模式' : '已退出规划模式' }
+      }
+      if (event.type === 'compaction/start') {
+        return { kind: 'note', text: '正在压缩会话上下文' }
+      }
+      if (event.type === 'compaction/end') {
+        return { kind: 'note', text: '会话上下文压缩完成' }
+      }
       if (event.type === 'assistant/message' && !data.interrupted && Array.isArray(data.message?.content)) {
         let text = ''
         for (const part of data.message.content.slice(0, 64)) {

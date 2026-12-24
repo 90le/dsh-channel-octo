@@ -20,7 +20,7 @@ export function authorizedTools(config, job) {
 }
 
 export const textCommands = {
-  help: '可用命令：/help 帮助、/status 当前会话状态、/new 新会话、/stop 停止当前任务、/rules 查看规则、/tools 查看可用工具、/model [模型或预设] 查看或切换当前频道模型。',
+  help: '可用命令：/help 帮助、/status 当前会话状态、/new 新会话、/stop 停止当前任务、/compact 压缩会话上下文、/rules 查看规则、/tools 查看可用工具、/model [模型|预设|default] 查看或切换当前频道模型。',
   status: 'DSH 已收到这条消息，当前会话可以正常处理消息。',
   new: '已开启新会话，旧会话记录仍可在 DSH 查看。',
 }
@@ -80,6 +80,29 @@ export const commandMethods = {
       this.store.session(conversation, config.idleMinutes, Date.now(), true)
       return textCommands.new
     }
+    if (command === 'compact') {
+      const session = this.store?.session?.(conversation, config.idleMinutes)
+      if (!session?.created || !session.session_id) {
+        return '当前频道尚未建立可压缩的会话。'
+      }
+      if (typeof this.host?.compactSession !== 'function') {
+        return '当前 DSH 宿主不支持原生会话压缩。'
+      }
+      const outcome = await this.host.compactSession(session.session_id, signal, channelConfig)
+      if (outcome?.ok) {
+        this.telemetry?.recordCompaction?.()
+        return outcome.compacted
+          ? '已通过 DSH 原生压缩完成上下文瘦身，后续对话将继续保留关键摘要。'
+          : '当前会话上下文较短，暂无需压缩。'
+      }
+      if (outcome?.reason === 'session_busy' || outcome?.reason === 'busy') {
+        return '当前会话正在执行任务，请等待完成后再执行 /compact。'
+      }
+      if (outcome?.reason === 'compaction_unavailable') {
+        return '当前 DSH 宿主未启用 compaction 服务。'
+      }
+      return '会话压缩未完成，请稍后重试。'
+    }
     if (command === 'status') {
       const kind = config.botKind === 'app' ? 'app' : 'user'
       const transport = config.transport ?? 'events'
@@ -88,21 +111,26 @@ export const commandMethods = {
         : (this.host?.modelSelection?.(channelConfig)
           ? (() => { try { const s = this.host.modelSelection(channelConfig); return `${s.provider}/${s.model}` } catch { return 'default' } })()
           : 'default')
-      const preset = channelConfig.agentPreset ?? 'octo-text'
+      const rawPreset = channelConfig.agentPreset
+      const preset = !rawPreset || rawPreset === 'octo-text'
+        ? `跟随 DSH 默认 (${this.host?.ctx?.agentPresets?.defaultId || 'standard'})`
+        : rawPreset
       const { active, queued } = countJobs(this)
       const eventRec = this.store?.eventRecovery?.()
       const dirRec = this.store?.directoryRecovery?.()
       const recoverySummary = eventRec ? `event=${eventRec.ready ? 'ready' : eventRec.failed ? 'failed' : 'pending'}` : 'event=n/a'
       const dirSummary = dirRec?.startedAt ? `, dir=${dirRec.ready ? 'ready' : dirRec.failed ? 'failed' : 'pending'}` : ''
-      const wafBlocks = Number.isInteger(this.progress?.wafBlockedCount) ? this.progress.wafBlockedCount : 0
+      const snap = this.telemetry?.snapshot?.()
+      const wafBlocks = snap?.wafBlockedCount ?? (Number.isInteger(this.progress?.wafBlockedCount) ? this.progress.wafBlockedCount : 0)
       const wafProfile = this.progress?.profile ?? 'compact'
+      const ttftLine = snap?.avgTtftMs != null ? ` | 平均首字 ${snap.avgTtftMs}ms` : ''
       return [
         `状态：在线`,
         `身份：${config.botUid ?? 'unknown'} (${kind})`,
         `传输：${transport}`,
         `模型：${model}${channelConfig.overridden ? ' (频道覆盖)' : ''} | 预设：${preset}`,
         `工作区：${config.cwd}`,
-        `任务：处理中 ${active} / 排队 ${queued}`,
+        `任务：处理中 ${active} / 排队 ${queued}${ttftLine}`,
         `恢复：${recoverySummary}${dirSummary} | 卡片/WAF：${wafProfile} (blocks=${wafBlocks})`,
       ].join('\n')
     }
@@ -157,9 +185,25 @@ export const commandMethods = {
               return sel?.provider && sel?.model ? `${sel.provider}/${sel.model}` : 'default'
             } catch { return 'default' }
           })()
-      const currentPreset = channelConfig.agentPreset ?? 'octo-text'
+      const currentPreset = !channelConfig.agentPreset || channelConfig.agentPreset === 'octo-text'
+        ? `跟随 DSH 默认 (${this.host?.ctx?.agentPresets?.defaultId || 'standard'})`
+        : channelConfig.agentPreset
       if (!commandArg) {
-        return `当前频道模型：${currentModel}\n当前预设：${currentPreset}\n来源：${channelConfig.overridden ? '频道覆盖' : '账号默认'}`
+        const lines = [
+          `当前频道模型：${currentModel}`,
+          `当前预设：${currentPreset}`,
+          `来源：${channelConfig.overridden ? '频道覆盖' : '账号默认'}`,
+          `切换示例：/model <provider>/<model> | /model <preset> | /model default`,
+        ]
+        try {
+          const presets = this.host?.ctx?.get?.('agentPresets')
+          if (typeof presets?.compositionInventory === 'function') {
+            const rows = await presets.compositionInventory()
+            const ids = (rows ?? []).filter(r => !r?.broken).map(r => r?.id ?? r?.presetId).filter(Boolean)
+            if (ids.length) lines.push(`可用预设：${ids.slice(0, 8).join(', ')}`)
+          }
+        } catch {}
+        return lines.join('\n')
       }
       if (!isValidModelArg(commandArg)) {
         return '无效的模型或预设参数，仅允许安全的单行 ASCII 标识符。'
@@ -169,6 +213,23 @@ export const commandMethods = {
         : (!!config.ownerUid && job.sender === config.ownerUid)
       if (!isOperator) {
         return '仅账号所有者或授权操作员可切换频道模型。'
+      }
+      if (commandArg === 'default' || commandArg === 'reset') {
+        const existing = { ...(this.config.channelOverrides?.[recipient] ?? this.store?.getChannelOverride?.(recipient)?.override ?? {}) }
+        delete existing.provider
+        delete existing.model
+        delete existing.reasoningEffort
+        delete existing.agentPreset
+        if (Object.keys(existing).length > 0) {
+          this.config.channelOverrides = { ...(this.config.channelOverrides ?? {}), [recipient]: existing }
+          this.store?.setChannelOverride?.(recipient, existing)
+        } else {
+          const nextMap = { ...(this.config.channelOverrides ?? {}) }
+          delete nextMap[recipient]
+          this.config.channelOverrides = nextMap
+          this.store?.deleteChannelOverride?.(recipient)
+        }
+        return '已恢复当前频道的模型与预设为账号默认设置。'
       }
       let nextOverride
       const slashIndex = commandArg.indexOf('/')
@@ -200,7 +261,7 @@ export const commandMethods = {
             return `无法验证预设可用性：${commandArg}`
           }
         }
-        nextOverride = { agentPreset: commandArg }
+        nextOverride = { agentPreset: commandArg === 'octo-text' ? '' : commandArg }
       }
       const validated = validateChannelOverride(nextOverride)
       const existing = this.config.channelOverrides?.[recipient] ?? this.store?.getChannelOverride?.(recipient)?.override ?? {}
@@ -209,7 +270,7 @@ export const commandMethods = {
       this.store?.setChannelOverride?.(recipient, merged)
       return nextOverride.model
         ? `已更新当前频道模型为：${nextOverride.provider}/${nextOverride.model}`
-        : `已更新当前频道预设为：${nextOverride.agentPreset}`
+        : `已更新当前频道预设为：${nextOverride.agentPreset || '跟随 DSH 默认'}`
     }
     return textCommands[command] ?? textCommands.help
   },

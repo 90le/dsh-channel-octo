@@ -1,4 +1,5 @@
-import { createWorkspaceInstructionEditor } from './assistant-view.js'
+import { createWorkspaceInstructionEditor } from './workspace-instructions-view.js'
+import { createOverridesView } from './overrides-view.js'
 
 const builtinPolicy = {
   'text-only': ['仅文字（无工具）', 'Text only (no tools)'],
@@ -8,7 +9,7 @@ const builtinPolicy = {
   auto: ['自动（逐次审批）', 'Auto (per-call review)'],
 }
 const builtinPreset = {
-  'octo-text': ['Octo 文字模式', 'Octo text mode'],
+  '': ['跟随 DSH 默认预设', 'Follow DSH default preset'],
   standard: ['标准模式', 'Standard'],
   minimal: ['极简模式', 'Minimal'],
   ptc: ['PTC 模式', 'PTC mode'],
@@ -23,10 +24,10 @@ const builtinEffort = {
 }
 const copy = {
   unnamed: ['Octo 账号', 'Octo account'],
-  accountTab: ['账号连接', 'Connection'], assistantTab: ['专属助理', 'Assistant'],
+  accountTab: ['账号连接', 'Connection'], assistantTab: ['Agent 运行时', 'Agent runtime'],
   messagesTab: ['消息行为', 'Messages'], advancedTab: ['高级管理', 'Advanced'],
-  assistantIntro: ['每个 Bot 自动拥有一位专属助理，以下设置仅用于此 Bot。', 'Each bot has its own assistant. These settings apply only to this bot.'],
-  setupHint: ['验证 Bot 令牌，并在「专属助理」选择工作区，即可创建账号。', 'Verify the bot token and choose a workspace under Assistant to create the account.'],
+  assistantIntro: ['配置此 Bot 使用的 DSH 工作区、原生预设、模型与权限；不额外创建自定义预设。', 'Configure this bot’s DSH workspace, native preset, model and permissions.'],
+  setupHint: ['验证 Bot 令牌，并在「Agent 运行时」选择工作区，即可创建账号。', 'Verify the bot token and choose a workspace under Agent runtime to create the account.'],
   savedHint: ['设置自动保存，后续消息生效。', 'Changes save automatically and apply to subsequent messages.'],
   assistant: ['专属助理', 'Assistant'],
   assistantHint: ['工作区、模型、预设和权限请在「助理」页编辑。', 'Use the Assistants tab to edit the workspace, model, preset and permissions.'],
@@ -59,7 +60,7 @@ const copy = {
   workspace: ['工作区', 'Workspace'],
   currentWorkspace: ['当前工作区', 'Current workspace'],
   agentPreset: ['Agent 预设', 'Agent preset'],
-  defaultPreset: ['Octo 文字模式', 'Octo text mode'],
+  defaultPreset: ['跟随 DSH 默认预设', 'Follow DSH default preset'],
   defaultModel: ['使用 DSH 默认模型', 'Use the DSH default model'],
   pickWorkspace: ['请选择工作区', 'Select a workspace'],
   noWorkspaces: ['暂无可选工作区', 'No workspaces available'],
@@ -111,7 +112,7 @@ const copy = {
   groupCommands: ['群聊快捷命令', 'Group shortcuts'],
   commandsOff: ['仅正常对话', 'Conversation only'],
   commandsSafe: ['允许频道快捷命令', 'Allow channel shortcuts'],
-  commandsHint: ['开启后可用 /help、/status、/new、/stop。私聊限已准入的 Bot 所有者或名单用户；群聊和子区仅 Bot 所有者可用。/stop 只停止当前频道正在处理的任务。此设置不转发其他插件命令；工具访问由“工具使用范围”和“权限策略”控制。', 'Enables /help, /status, /new and /stop. In DMs, only the admitted bot owner or allowlisted users can use them. In groups and topics, only the bot owner can use them. /stop stops only the current task in that conversation. This setting does not forward other plugins’ commands. Tool access is controlled by tool scope and permission.'],
+  commandsHint: ['开启后可用 /help、/status、/new、/stop、/compact、/rules、/tools、/model。私聊限已准入的 Bot 所有者或名单用户；群聊和子区仅 Bot 所有者可用。/stop 只停止当前频道正在处理的任务。此设置不转发其他插件命令；工具访问由“工具使用范围”和“权限策略”控制。', 'Enables /help, /status, /new, /stop, /compact, /rules, /tools and /model. In DMs, only the admitted bot owner or allowlisted users can use them. In groups and topics, only the bot owner can use them. /stop stops only the current task in that conversation. Tool access is controlled by tool scope and permission.'],
   allowFiles: ['允许处理文件附件', 'Allow file attachments'],
   autoTranscribeVoice: ['自动转写语音消息', 'Auto-transcribe voice messages'],
   autoTranscribeVoiceNote: ['仅对 User Bot 生效。收到语音附件时自动尝试转写；失败或超限时自动回退，不阻塞消息。', 'User Bot only. Automatically attempts to transcribe incoming voice attachments; falls back gracefully on failure or oversize without blocking the message.'],
@@ -148,7 +149,7 @@ export function accountFields(account) {
     model: account?.model ?? '',
     reasoningEffort: account?.reasoningEffort ?? '',
     permission: account?.permission ?? 'text-only',
-    agentPreset: account?.agentPreset ?? 'octo-text',
+    agentPreset: account?.agentPreset === 'octo-text' ? '' : (account?.agentPreset ?? ''),
     toolScope: account?.toolScope ?? 'private',
     senderPolicy: account?.senderPolicy ?? 'octo',
     allowedUids: account?.allowedUids ?? [],
@@ -166,6 +167,7 @@ export function accountFields(account) {
 export function createAccountEditor(React, { Button, Input }) {
   const { createElement: h, useEffect, useId, useRef, useState } = React
   const WorkspaceInstructions = createWorkspaceInstructionEditor(React, { Button })
+  const OverridesView = createOverridesView(React, { Button, Input })
 
   function AccountForm({ account, options, allowCredentials, onVerify, onSave, onCancel,
     onDiagnose, onReconnect, onRemove, t, lang = 'zh', connectionStatus, errorMessage, management, request, canManage }) {
@@ -286,11 +288,11 @@ export function createAccountEditor(React, { Button, Input }) {
       disabled: item.disabled === true,
     }))
     const policyItems = choices(catalogChoices(policies, builtinPolicy), initial.permission)
-    const presetOptions = catalogChoices(presets, builtinPreset)
-    if (!presetOptions.some(item => item.value === 'octo-text')) {
-      presetOptions.unshift({ value: 'octo-text', label: tr('defaultPreset') })
+    const presetOptions = catalogChoices(presets.filter(item => item.id !== 'octo-text'), builtinPreset)
+    if (!presetOptions.some(item => item.value === '')) {
+      presetOptions.unshift({ value: '', label: tr('defaultPreset') })
     }
-    const presetItems = choices(presetOptions, initial.agentPreset)
+    const presetItems = choices(presetOptions, initial.agentPreset === 'octo-text' ? '' : initial.agentPreset)
     const effortLabel = value => Object.hasOwn(builtinEffort, value) ? builtinEffort[value][lang === 'zh' ? 0 : 1] : value
     const effortItems = choices(efforts.map(value => ({ value, label: effortLabel(value) })), originalEffort, effortLabel(originalEffort))
     const validChoice = (items, value, original) => (editing && value === original)
@@ -441,8 +443,9 @@ export function createAccountEditor(React, { Button, Input }) {
       h('details', { className: 'dsho-account-help' }, h('summary', null, tr('toolScope')),
         hint(app ? 'appToolScopeHint' : 'toolScopeHint'),
         policies.some(item => item.disabled) && hint('policyDisabled')),
-      h(WorkspaceInstructions, { key: account?.cwd, lang, request, assistantId: account?.assistantId,
-        cwd: account?.cwd, disabled: !canManage || draft.cwd !== account?.cwd }))
+      h(WorkspaceInstructions, { key: account?.cwd, lang, request, accountId: account?.id, assistantId: account?.assistantId,
+        cwd: account?.cwd, disabled: !canManage || draft.cwd !== account?.cwd }),
+      editing && h(OverridesView, { accountId: account.id, options, request, lang, disabled: !canManage || locked }))
     const messageSettings = h(React.Fragment, null,
       h('div', { className: 'dsho-account-settings' },
         select('sender', 'senderPolicy', senderItems, draft.senderPolicy, senderPolicy => update({ senderPolicy })),

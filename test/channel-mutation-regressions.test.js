@@ -32,19 +32,25 @@ function fixture(route = GROUP) {
   const base = ROOT + (route.channel_type === 5 ? '/threads/' + T : '')
   const hooks = base + '/incoming-webhooks'
   const readMessage = route.channel_type === 1 ? '/v1/bot/messages/person/owner/' + MID : base + '/messages/' + MID
-  const config = { apiBase: 'https://mutation-regressions.invalid', token: 'bf_synthetic',
-    botUid: 'bot', ownerUid: 'owner', spaceId: 'space', senderPolicy: 'octo', channelPolicy: 'joined' }
+  const config = {
+    apiBase: 'https://mutation-regressions.invalid', token: 'bf_synthetic',
+    botUid: 'bot', ownerUid: 'owner', spaceId: 'space', senderPolicy: 'octo', channelPolicy: 'joined'
+  }
   const state = {
     members: [{ uid: 'owner', name: 'Owner', robot: 0, role: 1 },
-      { uid: 'bot', name: 'Bot', robot: 1, role: 0 },
-      { uid: 'human', name: 'Human', robot: 0, role: 0 },
-      { uid: 'peer-bot', name: 'Peer bot', robot: 1, role: 0 }],
-    hook: { webhook_id: H, group_no: G, ...(route.channel_type === 5 && { thread_short_id: T }),
+    { uid: 'bot', name: 'Bot', robot: 1, role: 0 },
+    { uid: 'human', name: 'Human', robot: 0, role: 0 },
+    { uid: 'peer-bot', name: 'Peer bot', robot: 1, role: 0 }],
+    hook: {
+      webhook_id: H, group_no: G, ...(route.channel_type === 5 && { thread_short_id: T }),
       creator_uid: 'bot', name: 'Build notifications', avatar: '/private/' + CANARY,
       status: 1, allow_mention_all: 0, allow_mention_bots: 0,
-      mention_uids: [], last_used_at: 0, call_count: 0, created_at: 1 },
-    message: { ...route, message_id: MID, message_seq: 7, from_uid: 'bot',
-      payload: createCard({ title: 'Completed report', text: 'Synthetic display card' }) },
+      mention_uids: [], last_used_at: 0, call_count: 0, created_at: 1
+    },
+    message: {
+      ...route, message_id: MID, message_seq: 7, from_uid: 'bot',
+      payload: createCard({ title: 'Completed report', text: 'Synthetic display card' })
+    },
     revisions: 3, before: undefined, reply: undefined,
   }
   config.fetchImpl = async (input, init) => {
@@ -52,8 +58,10 @@ function fixture(route = GROUP) {
     assert.equal(url.origin, config.apiBase)
     assert.equal(init.redirect, 'manual')
     assert.equal(init.headers.Authorization, 'Bearer bf_synthetic')
-    const call = { path: url.pathname, method: init.method,
-      body: init.body === undefined ? undefined : JSON.parse(init.body) }
+    const call = {
+      path: url.pathname, method: init.method,
+      body: init.body === undefined ? undefined : JSON.parse(init.body)
+    }
     calls.push(call)
     await state.before?.(call)
     let response
@@ -85,9 +93,11 @@ function fixture(route = GROUP) {
           assert.equal(call.body, undefined, 'the server test route accepts no custom push payload')
           // testPush uses stored configuration, filters departed members, permits
           // targeted bot UIDs, and suppresses broadcasts even when flags are on.
-          deliveries.push({ ...route, from_uid: H, mention: {
-            uids: state.hook.mention_uids.filter(uid => state.members.some(row => row.uid === uid)),
-          } })
+          deliveries.push({
+            ...route, from_uid: H, mention: {
+              uids: state.hook.mention_uids.filter(uid => state.members.some(row => row.uid === uid)),
+            }
+          })
           return new Response('{"status":0,"message_id":9223372036854775806}')
         } else if (call.path === '/v1/bot/message/card/revisions/clear' && call.method === 'POST') {
           response = { cleared: state.revisions }
@@ -98,8 +108,10 @@ function fixture(route = GROUP) {
     return response instanceof Response ? response : Response.json(response)
   }
   const api = new OctoClient(config)
-  return { api, config, state, calls, writes, deliveries, hooks, readMessage,
-    run: (operation, args, who = 'owner', abort = signal()) => api.channel.dispatch(route, who, operation, args, abort) }
+  return {
+    api, config, state, calls, writes, deliveries, hooks, readMessage,
+    run: (operation, args, who = 'owner', abort = signal()) => api.channel.dispatch(route, who, operation, args, abort)
+  }
 }
 
 test('webhook management separates human administrator, bot creator and bot_admin', async t => {
@@ -120,8 +132,12 @@ test('webhook management separates human administrator, bot creator and bot_admi
         if (scenario === 'departed-creator' && operation === 'webhooks.test') {
           // The server rejects creator departure atomically. This is an ordinary
           // HTTP 409 fixture, deliberately not the other agent's wire400 cases.
-          f.state.reply = () => Response.json({ error: { code: 'err.server.incomingwebhook.mgmt_creator_left',
-            http_status: 409 }, status: 409 }, { status: 409 })
+          f.state.reply = () => Response.json({
+            error: {
+              code: 'err.server.incomingwebhook.mgmt_creator_left',
+              http_status: 409
+            }, status: 409
+          }, { status: 409 })
           await assert.rejects(f.run(operation, args))
           assert.equal(f.writes.length, 1)
         } else if (['bot-manager', 'departed-creator'].includes(scenario)) {
@@ -139,8 +155,10 @@ test('webhook management separates human administrator, bot creator and bot_admi
 test('disabled webhook test really sends targeted human/bot mentions in the exact route, never broadcasts', async () => {
   for (const route of [GROUP, TOPIC]) {
     const f = fixture(route)
-    Object.assign(f.state.hook, { status: 0, allow_mention_all: 1, allow_mention_bots: 1,
-      mention_uids: ['human', 'peer-bot', 'departed'] })
+    Object.assign(f.state.hook, {
+      status: 0, allow_mention_all: 1, allow_mention_bots: 1,
+      mention_uids: ['human', 'peer-bot', 'departed']
+    })
     const receipt = await f.run('webhooks.test', { webhook_id: H, confirm_send: true })
     assert.equal(receipt.message_id, MID, 'int64 receipt must survive the actual HTTP JSON decoder')
     assert.equal(receipt.broadcast, false)
@@ -209,11 +227,13 @@ test('clear rejects pending display frames in original and effective content, in
   const managed = [
     ['question', createCard({ title: 'DSH 等待你的回答（1/2）', text: 'Choose a value' })],
     ['approval', createCard({ title: 'DSH 等待你的批准', text: 'Review the operation' })],
-    ['progress', createCard({ title: 'DSH 回复进度', text: 'Waiting for approval' })],
+    ['progress', createCard({ title: '回复进度', text: 'Waiting for approval' })],
     ['question receipt', createCard({ title: 'DSH 提问回执', text: 'The turn is continuing' })],
     ['interactive form', createCard({ title: 'Pending form', actions: [{ id: 'accept', label: 'Accept' }] })],
-    ['Registry', { type: 17, profile: 'octo/v1', template_ref: { id: 'ai.reasoning-process', version: '0.4.1' },
-      state: 'reasoning', data: { title: 'Processing' } }],
+    ['Registry', {
+      type: 17, profile: 'octo/v1', template_ref: { id: 'ai.reasoning-process', version: '0.4.1' },
+      state: 'reasoning', data: { title: 'Processing' }
+    }],
   ]
   for (const [name, payload] of managed) {
     for (const representation of ['original', 'base64', 'effective']) {
@@ -280,40 +300,50 @@ test('read-only worker mounts reads and refuses all four new mutations even by h
     const dispatched = [], definitions = new Map(), state = { phase: 'queued' }
     const store = {
       running() { state.phase = 'running' }, session: () => ({ session_id: 'synthetic-session', created: false }),
-      sessionCreated() {}, ready() { state.phase = 'ready' }, sending() {}, sent() { state.phase = 'sent' },
+      sessionCreated() { }, ready() { state.phase = 'ready' }, sending() { }, sent() { state.phase = 'sent' },
       review(_seq, reason) { state.phase = reason }, discard(_seq, reason) { state.phase = reason },
     }
-    const api = { async allowsMessage() { return true }, async rules() { return [] }, async send() { return '900' },
-      channel: { async members() { return [] }, async dispatch(...args) { dispatched.push(args); return {} } } }
-    const config = { botUid: 'bot', ownerUid: 'owner', spaceId: 'space', toolScope: 'owner',
-      toolPermission: 'read-only', senderPolicy: 'octo', channelPolicy: 'joined', allowed: new Set() }
+    const api = {
+      async allowsMessage() { return true }, async rules() { return [] }, async send() { return '900' },
+      channel: { async members() { return [] }, async dispatch(...args) { dispatched.push(args); return {} } }
+    }
+    const config = {
+      botUid: 'bot', ownerUid: 'owner', spaceId: 'space', toolScope: 'owner',
+      toolPermission: 'read-only', senderPolicy: 'octo', channelPolicy: 'joined', allowed: new Set()
+    }
     const scoped = {
-      get: name => name === 'tools' ? { register(definition) {
-        definitions.set(definition.name, definition)
-        return () => definitions.delete(definition.name)
-      } } : undefined,
+      get: name => name === 'tools' ? {
+        register(definition) {
+          definitions.set(definition.name, definition)
+          return () => definitions.delete(definition.name)
+        }
+      } : undefined,
       effect(factory) { const dispose = [...factory()]; return () => { for (const fn of dispose.reverse()) fn() } },
     }
-    const worker = new Worker({ api, store, config, log() {}, host: {
-      async run(_session, _input, created, lifetime, _rules, _stage, _timeout, _allowed, extras) {
-        visited = true
-        await created()
-        const off = mountChannelTools(scoped, { ...extras.channelTools, signal: lifetime, isActive: () => true })
-        try {
-          for (const [operation, args] of mutations) {
-            const name = 'octo_' + operation.replaceAll('.', '_')
-            assert.equal(definitions.has(name), false, name + ' must not be in the read-only schema')
-            await assert.rejects(Promise.resolve().then(() => extras.channelTools.execute(name, args, lifetime)))
-          }
-          assert.ok(definitions.has('octo_messages_recent'))
-          assert.equal(definitions.has('octo_webhooks_list'), route.channel_type !== 1)
-          await definitions.get('octo_messages_recent').execute({}, { signal: lifetime })
-        } catch (error) { captured = error } finally { off() }
-        return 'Synthetic completion'
-      },
-    } })
-    await worker.process({ seq: 1, state: 'queued', sender: 'owner', channel_id: route.channel_id,
-      channel_type: route.channel_type, message_id: '1', message_seq: 1, input: 'Inspect current conversation' }, signal())
+    const worker = new Worker({
+      api, store, config, log() { }, host: {
+        async run(_session, _input, created, lifetime, _rules, _stage, _timeout, _allowed, extras) {
+          visited = true
+          await created()
+          const off = mountChannelTools(scoped, { ...extras.channelTools, signal: lifetime, isActive: () => true })
+          try {
+            for (const [operation, args] of mutations) {
+              const name = 'octo_' + operation.replaceAll('.', '_')
+              assert.equal(definitions.has(name), false, name + ' must not be in the read-only schema')
+              await assert.rejects(Promise.resolve().then(() => extras.channelTools.execute(name, args, lifetime)))
+            }
+            assert.ok(definitions.has('octo_messages_recent'))
+            assert.equal(definitions.has('octo_webhooks_list'), route.channel_type !== 1)
+            await definitions.get('octo_messages_recent').execute({}, { signal: lifetime })
+          } catch (error) { captured = error } finally { off() }
+          return 'Synthetic completion'
+        },
+      }
+    })
+    await worker.process({
+      seq: 1, state: 'queued', sender: 'owner', channel_id: route.channel_id,
+      channel_type: route.channel_type, message_id: '1', message_seq: 1, input: 'Inspect current conversation'
+    }, signal())
     assert.equal(visited, true, 'the real worker must reach host mounting')
     if (captured) throw captured
     assert.equal(state.phase, 'sent')

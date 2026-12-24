@@ -38,21 +38,57 @@ export function finalMentions(text, members = []) {
 }
 
 // Preserve Markdown blocks instead of slicing through a link, table, or code fence.
-// The worker independently caps the entire answer; an oversized single block stays intact.
+// When a single fenced code block exceeds target chars, split it cleanly on newline
+// boundaries while closing and reopening the fence so Markdown never breaks.
+function splitOversizedCodeBlock(block, target) {
+  const match = /^(`{3,}|~{3,})([^\n]*)\n([\s\S]*?)\n\1[ \t]*$/u.exec(block.trimEnd())
+  if (!match) return [block]
+  const [, fence, info, body] = match
+  const opener = `${fence}${info}\n`
+  const closer = `\n${fence}`
+  const maxBody = Math.max(80, target - opener.length - closer.length)
+  const lines = body.split('\n')
+  const parts = []
+  let current = ''
+  for (const line of lines) {
+    const candidate = current ? `${current}\n${line}` : line
+    if (current && Array.from(candidate).length > maxBody) {
+      parts.push(opener + current + closer)
+      current = line
+    } else {
+      current = candidate
+    }
+  }
+  if (current || !parts.length) parts.push(opener + current + closer)
+  return parts
+}
+
 export function textSegments(text, target = 1800) {
   const roots = fromMarkdown(text).children
   if (!roots.length) return text ? [text] : []
   const chunks = []
   let start = 0, end = 0
+  const flushRange = (from, to) => {
+    const slice = text.slice(from, to)
+    if (!slice.trim()) return
+    if (Array.from(slice).length > target) {
+      const node = roots.find(n => n.position.start.offset >= from && n.position.end.offset <= to && n.type === 'code')
+      if (node && node.position.start.offset === from && node.position.end.offset === to) {
+        chunks.push(...splitOversizedCodeBlock(slice, target))
+        return
+      }
+    }
+    chunks.push(slice)
+  }
   for (const node of roots) {
     const next = node.position.end.offset
     if (end > start && Array.from(text.slice(start, next)).length > target) {
-      chunks.push(text.slice(start, end))
+      flushRange(start, end)
       start = end
     }
     end = next
   }
-  if (start < text.length) chunks.push(text.slice(start))
+  if (start < text.length) flushRange(start, text.length)
   return chunks.filter(chunk => chunk.trim())
 }
 

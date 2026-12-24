@@ -130,9 +130,44 @@ export function createDoctorView(React, { Button }) {
       report ? h(Report, { report, lang, tr }) : !working && !error && h('p', { className: 'dsho-account-note' }, tr('idle'))))
   }
 
-  return function DoctorView({ accountId, accountLabel, lang = 'zh', disabled = false, busy = false, perform }) {
+  function InlinePanel({ accountLabel, lang, disabled, busy, perform }) {
+    const tr = talk(lang)
+    const alive = useRef(true)
+    const [working, setWorking] = useState(false)
+    const [report, setReport] = useState(null)
+    const [error, setError] = useState('')
+    const run = async () => {
+      if (disabled || busy || working) return
+      setWorking(true)
+      setError('')
+      try {
+        const result = await perform()
+        if (alive.current) setReport(result)
+      } catch (err) {
+        if (alive.current) setError(tr('failed') + (err?.message ? ` (${err.message})` : ''))
+      } finally {
+        if (alive.current) setWorking(false)
+      }
+    }
+    useEffect(() => {
+      alive.current = true
+      void run()
+      return () => { alive.current = false }
+    }, [accountLabel])
+    return h('section', { className: 'dsho-card dsho-panel', 'aria-label': tr('title') },
+      h('style', null, styles),
+      h('div', { className: 'dsho-head' },
+        h('div', null, h('h3', null, tr('title')), h('p', { className: 'dsho-muted' }, tr('hint'))),
+        h(Button, { type: 'button', variant: 'outline', size: 'sm', disabled: !!(disabled || busy || working), onClick: run }, tr('run'))),
+      working && h('p', { role: 'status', className: 'dsho-muted' }, tr('loading')),
+      error && h('p', { role: 'alert', className: 'dsho-alert' }, error),
+      report ? h(Report, { report, lang, tr }) : !working && !error && h('p', { className: 'dsho-muted' }, tr('idle')))
+  }
+
+  return function DoctorView({ accountId, accountLabel, lang = 'zh', disabled = false, busy = false, perform, inline = false }) {
     const tr = talk(lang)
     const [open, setOpen] = useState(false)
+    if (inline) return h(InlinePanel, { key: accountId || 'default', accountLabel, lang, disabled, busy, perform })
     return h('section', { className: 'dsho-account-footer', 'aria-label': tr('open') },
       h('div', { className: 'dsho-account-buttons' },
         h(Button, { type: 'button', variant: 'outline', size: 'sm', disabled: !!(disabled || busy), onClick: () => setOpen(true) }, tr('open'))),

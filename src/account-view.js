@@ -191,7 +191,7 @@ export function createBotCommandMenu(React, { Button }) {
     }
     return h('section', { className: 'dsho-account-footer', 'aria-label': tr('commandMenu') },
       h('strong', null, tr('commandMenu')),
-      h('p', { className: 'dsho-account-note' }, '/help · /status · /new · /stop'),
+      h('p', { className: 'dsho-account-note' }, '/help · /status · /new · /stop · /compact · /rules · /tools · /model'),
       h('p', { className: 'dsho-account-note' }, tr(disabled ? 'menuUnavailable' : 'menuHint')),
       h('div', { className: 'dsho-account-buttons' }, ...['publish', 'clear'].map(kind =>
         h(Button, { key: kind, type: 'button', variant: 'outline', size: 'sm', disabled: !!blocked,
@@ -427,6 +427,13 @@ export function createAccountView(React, primitives, { request, status, label })
       h('ul', { id: rosterId, className: 'dsho-account-items', hidden: !open }, ...accounts.map(account =>
         h('li', { className: 'dsho-account-line', key: account.id },
           h(AccountName, { account, tr, disabled: !!busy || !data.canManage, rename }),
+          account.metrics && (account.metrics.activeTurns > 0 || account.metrics.reviewCount > 0 || account.metrics.avgTtftMs != null)
+            ? h('span', { className: 'dsho-muted', style: { fontSize: 11, whiteSpace: 'nowrap' } }, [
+              account.metrics.activeTurns > 0 ? (lang === 'zh' ? `运行 ${account.metrics.activeTurns}` : `run ${account.metrics.activeTurns}`) : null,
+              account.metrics.reviewCount > 0 ? (lang === 'zh' ? `待核对 ${account.metrics.reviewCount}` : `review ${account.metrics.reviewCount}`) : null,
+              account.metrics.avgTtftMs != null ? `TTFT ${account.metrics.avgTtftMs}ms` : null,
+            ].filter(Boolean).join(' · '))
+            : null,
           busy === account.id ? h('span', { className: 'dsho-badge dsho-busy', role: 'status' }, tr('processing'))
             : status(account.enabled === false ? 'disabled' : account.status, lang),
           h('div', { className: 'dsho-account-receive', title: tr('receiveHint') },

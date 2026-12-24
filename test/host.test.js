@@ -181,7 +181,7 @@ test('DSH scopes tools and only forwards the result of the claimed turn', async 
   const session = { session_id: agentId, created: 0 }
   assert.equal(await host.run(session, 'hello', () => calls.push('session stored'), signal), 'final answer')
   assert.deepEqual(calls, [
-    ['create', agentId], ['mount', 'octo-text'], ['restrict', { allow: [] }],
+    ['create', agentId], ['mount', 'standard'], ['restrict', { allow: [] }],
     ['guard', 'Octo IM sessions cannot execute tools'], 'flush', 'session stored',
     ['prompt', 'hello'], 'flush', 'dispose',
   ])

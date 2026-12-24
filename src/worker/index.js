@@ -2,6 +2,7 @@ import { permitsRoute } from '../octo.js'
 import { Progress } from '../progress.js'
 import { QuestionBridge } from '../questions.js'
 import { InboxRecovery } from '../inbox.js'
+import { AccountTelemetry } from '../telemetry.js'
 import { authorizedTools, commandMethods } from './commands.js'
 import { deliveryMethods } from './delivery.js'
 import { inboundMethods } from './inbound.js'
@@ -11,9 +12,10 @@ import { executionMethods } from './execution.js'
 export { CLOSE_DEADLINE_MS, authorizedTools }
 
 export class Worker {
-  constructor({ api, store, host, config, log, attach, isArchived, proposeWebhookChat }) {
+  constructor({ api, store, host, config, log, attach, isArchived, proposeWebhookChat, telemetry }) {
     Object.assign(this, { api, store, host, config, log, attach, isArchived, proposeWebhookChat })
-    this.progress = new Progress(api, log)
+    this.telemetry = telemetry ?? new AccountTelemetry()
+    this.progress = new Progress(api, log, this.telemetry)
     this.questions = new QuestionBridge({ api, store, log })
     this.cursor = '0'
     this.steering = new Set()

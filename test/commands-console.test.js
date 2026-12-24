@@ -10,7 +10,7 @@ const topic = { ...group, channelType: 5 }
 const blocked = { kind: 'blocked' }
 
 test('SAFE_COMMANDS and BOT_COMMANDS expose the full Wave 1 command set', () => {
-  const expectedNames = ['help', 'status', 'new', 'stop', 'rules', 'tools', 'model']
+  const expectedNames = ['help', 'status', 'new', 'stop', 'compact', 'rules', 'tools', 'model']
   assert.deepEqual([...SAFE_COMMANDS], expectedNames)
   assert.deepEqual(BOT_COMMANDS.map(item => item.command), expectedNames)
   assert.deepEqual(botCommandMenu('publish').map(item => item.command), expectedNames)

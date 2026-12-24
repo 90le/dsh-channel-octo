@@ -17,6 +17,7 @@ const expected = [
   { command: 'status', description: '查看当前会话状态' },
   { command: 'new', description: '开始新会话' },
   { command: 'stop', description: '停止当前频道正在处理的任务' },
+  { command: 'compact', description: '压缩当前会话上下文' },
   { command: 'rules', description: '查看当前频道规则' },
   { command: 'tools', description: '查看当前频道可用工具' },
   { command: 'model', description: '查看或切换当前频道模型' },

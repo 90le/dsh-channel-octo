@@ -103,7 +103,7 @@ export function validateChannelOverride(raw) {
         result[key] = value
         break
       case 'agentPreset':
-        if (typeof value !== 'string' || !identifierPattern.test(value)) {
+        if (typeof value !== 'string' || (value !== '' && !identifierPattern.test(value))) {
           throw new Error('invalid_channel_override')
         }
         result[key] = value
@@ -172,8 +172,9 @@ function safeField(key, value) {
   switch (key) {
     case 'provider':
     case 'model':
-    case 'agentPreset':
       return typeof value === 'string' && identifierPattern.test(value) ? value : undefined
+    case 'agentPreset':
+      return typeof value === 'string' && (value === '' || identifierPattern.test(value)) ? value : undefined
     case 'reasoningEffort':
       return typeof value === 'string' && (value === '' || /^[A-Za-z0-9._-]{1,64}$/.test(value))
         ? value
@@ -212,7 +213,7 @@ export function resolveChannelConfig(accountConfig, channelId) {
     provider: typeof base.provider === 'string' ? base.provider : '',
     model: typeof base.model === 'string' ? base.model : '',
     reasoningEffort: typeof base.reasoningEffort === 'string' ? base.reasoningEffort : '',
-    agentPreset: typeof base.agentPreset === 'string' && base.agentPreset ? base.agentPreset : 'octo-text',
+    agentPreset: typeof base.agentPreset === 'string' ? base.agentPreset : '',
     soul: typeof base.soul === 'string' ? base.soul : '',
     progressExpansion: validProgressExpansion(base.progressExpansion) ? base.progressExpansion : 'collapsed',
     autoTranscribeVoice: base.autoTranscribeVoice === true,

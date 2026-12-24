@@ -90,10 +90,12 @@ const failureDetails = {
 const unknownFailure = '本次回复未完成。请先在 DSH 查看执行状态，再决定是否继续，避免重复操作。'
 
 async function autoTranscribeAudio(worker, config, channelConfig, attachments, signal) {
-  if (config.botKind === 'app' || config.allowFiles !== true || channelConfig.autoTranscribeVoice !== true) return ''
-  if (!Array.isArray(attachments) || !attachments.length || typeof worker.api?.transcribe !== 'function') return ''
-  const voice = voiceTool(worker.api, attachments)
-  if (!voice) return ''
+  if (config.allowFiles !== true || channelConfig.autoTranscribeVoice !== true) return ''
+  if (!Array.isArray(attachments) || !attachments.length) return ''
+  const useOcto = config.botKind !== 'app' && typeof worker.api?.transcribe === 'function'
+  const voice = useOcto ? voiceTool(worker.api, attachments) : undefined
+  const hostStt = typeof worker.host?.transcribeAudio === 'function'
+  if (!voice && !hostStt) return ''
   const maxAudioBytes = 16 * 1024 * 1024
   const transcripts = []
   for (const [index, file] of attachments.entries()) {
@@ -102,15 +104,26 @@ async function autoTranscribeAudio(worker, config, channelConfig, attachments, s
       worker.log('auto_transcribe_skipped_size')
       continue
     }
-    try {
-      const result = await voice.execute({ attachment: index, mode: 'append' }, signal)
-      if (typeof result?.text === 'string' && result.text.trim()) {
-        transcripts.push(result.text.trim())
+    let text = ''
+    if (voice) {
+      try {
+        const result = await voice.execute({ attachment: index, mode: 'append' }, signal)
+        if (typeof result?.text === 'string' && result.text.trim()) text = result.text.trim()
+      } catch {
+        signal.throwIfAborted()
+        worker.log('auto_transcribe_failed')
       }
-    } catch {
-      signal.throwIfAborted()
-      worker.log('auto_transcribe_failed')
     }
+    if (!text && hostStt) {
+      try {
+        const fallback = await worker.host.transcribeAudio(file, signal)
+        if (typeof fallback === 'string' && fallback.trim()) text = fallback.trim()
+      } catch {
+        signal.throwIfAborted()
+        worker.log('auto_transcribe_host_failed')
+      }
+    }
+    if (text) transcripts.push(text)
   }
   return transcripts.length ? `【语音自动转写】\n${transcripts.join('\n')}` : ''
 }
@@ -259,7 +272,7 @@ export const executionMethods = {
       const hasSessionOverride = channelConfig.overridden && (
         (channelConfig.provider && channelConfig.provider !== (config.provider ?? ''))
         || (channelConfig.model && channelConfig.model !== (config.model ?? ''))
-        || (channelConfig.agentPreset && channelConfig.agentPreset !== (config.agentPreset ?? 'octo-text'))
+        || (channelConfig.agentPreset && channelConfig.agentPreset !== (config.agentPreset ?? ''))
         || (channelConfig.threadRuleMode !== (config.threadRuleMode ?? 'thread-only'))
       )
       const overrideKey = hasSessionOverride
@@ -386,7 +399,12 @@ export const executionMethods = {
             if (rules && channelType === 5 && this.config.threadRuleMode !== config.threadRuleMode) {
               throw new Error('delivery_access_changed')
             }
-            return host.run(session, input, async () => {
+            const turnStartedAt = Date.now()
+            let ttftRecorded = false
+            this.telemetry?.turnStarted?.()
+            let turnOutcome = 'succeeded'
+            try {
+            return await host.run(session, input, async () => {
               if (!meta.deferredForm && this.store.sessionCreated(conversation, session.session_id) === false) {
                 throw new Error('session_missing')
               }
@@ -395,9 +413,17 @@ export const executionMethods = {
             phase => {
               if (phase === 'reused') this.log('dsh_session_reused')
               else progress.stage(phase)
+              if (phase === 'responding' && !ttftRecorded) {
+                ttftRecorded = true
+                this.telemetry?.recordTtft?.(Date.now() - turnStartedAt)
+              }
+              if (phase === 'approval') this.telemetry?.recordApprovalWait?.()
               if (phase === 'running') queueMicrotask(() => this.attemptSteering(activeWork))
             }, channelConfig.timeoutMs ?? config.timeoutMs, toolsAllowed,
             { attachments, order: inputOrder, authorCard, channelContext, taskContext: true, onTrace: trace => progress.trace(trace),
+              onTurnSnapshot: snap => {
+                if (snap?.truncated?.length) this.telemetry?.recordContextTruncation?.()
+              },
               channelConfig, channelId: recipient, channelType, senderId: job.sender,
               ...((channelType !== 1 || toolsAllowed) && config.toolPermission !== 'text-only' && this.api.channel && { channelTools: {
                 specs: [...operationSpecs.filter(availableOperation).map(spec => ({
@@ -518,6 +544,12 @@ export const executionMethods = {
               ...(toolsAllowed && config.allowFiles && { onDeliverables: files => { deliverables = files } }),
               ...(!meta.deferredForm && config.transport === 'websocket'
                 && { onSteer: offer => { state.steerActive = offer ? { job, offer, merged, sessionId: session.session_id, profile: config.sessionProfile } : undefined } }) })
+            } catch (err) {
+              turnOutcome = err === OCTO_STOP ? 'stopped' : 'failed'
+              throw err
+            } finally {
+              this.telemetry?.turnFinished?.(turnOutcome, Date.now() - turnStartedAt)
+            }
           }
           try { reply = await run() }
           catch (error) {

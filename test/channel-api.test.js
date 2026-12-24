@@ -14,10 +14,14 @@ const root = '/v1/bot/groups/' + G
 const signal = new AbortController().signal
 const secret = 'bf_TEST_CREDENTIAL_NEVER_RETURN'
 const config = { botUid: 'bot', spaceId: 'space', senderPolicy: 'octo', channelPolicy: 'joined', token: secret, ownerUid: 'human' }
-const thread = (short_id = T, changes = {}) => ({ group_no: G, short_id, channel_id: G + '____' + short_id,
-  channel_type: 5, name: 'Design', creator_uid: 'bot', status: 1, ...changes })
-const message = (changes = {}) => ({ message_id: '9223372036854775806', message_seq: 22,
-  from_uid: 'bot', ...route, payload: { type: 1, content: 'Original' }, ...changes })
+const thread = (short_id = T, changes = {}) => ({
+  group_no: G, short_id, channel_id: G + '____' + short_id,
+  channel_type: 5, name: 'Design', creator_uid: 'bot', status: 1, ...changes
+})
+const message = (changes = {}) => ({
+  message_id: '9223372036854775806', message_seq: 22,
+  from_uid: 'bot', ...route, payload: { type: 1, content: 'Original' }, ...changes
+})
 
 function fixture(configChanges = {}) {
   const calls = [], writes = []
@@ -114,12 +118,16 @@ const searchContracts = [
   { op: 'messages.search_all', path: '/v1/bot/messages/_search_all', key: 'searchAll', args: { keyword: 'report' } },
   { op: 'messages.search_around', path: '/v1/bot/messages/_search_around', key: 'searchAround', args: { anchor_message_id: '100' } },
 ]
-const searchHit = (live, channel = route) => ({ message_id: live.message_id, message_seq: live.message_seq,
+const searchHit = (live, channel = route) => ({
+  message_id: live.message_id, message_seq: live.message_seq,
   sender_id: live.from_uid, sender_name: 'Assistant', sent_at: '2026-11-09T01:02:03Z',
-  message_kind: 'text', snippet: secret, ...channel })
-const fileHit = live => ({ message_id: live.message_id, message_seq: live.message_seq, sender_id: live.from_uid,
+  message_kind: 'text', snippet: secret, ...channel
+})
+const fileHit = live => ({
+  message_id: live.message_id, message_seq: live.message_seq, sender_id: live.from_uid,
   sender_name: 'Assistant', sent_at: '2026-11-09T01:02:03Z', file_name: secret, file_ext: 'pdf',
-  file_size_bytes: 999, download_url: 'https://index.invalid/' + secret, preview_url: null, content_snippet: secret })
+  file_size_bytes: 999, download_url: 'https://index.invalid/' + secret, preview_url: null, content_snippet: secret
+})
 function searchFixture(contract, current = route, changes = {}) {
   const f = fixture(changes)
   const payload = contract.key === 'searchFiles' ? { type: 8, name: 'Current report.pdf', url: 'chat/current.pdf', size: 42 }
@@ -128,13 +136,17 @@ function searchFixture(contract, current = route, changes = {}) {
   f.live = message({ message_id: '100', message_seq: 10, ...current, payload })
   f.state.messages = { '100': f.live }
   f.hit = contract.key === 'searchFiles' ? fileHit(f.live)
-    : contract.key === 'searchMedia' ? { message_id: '100', message_seq: 10, sender_id: 'bot', sender_name: 'Assistant',
-      sent_at: '2026-11-09T01:02:03Z', media_kind: 'image', thumb_url: 'https://index.invalid/' + secret }
+    : contract.key === 'searchMedia' ? {
+      message_id: '100', message_seq: 10, sender_id: 'bot', sender_name: 'Assistant',
+      sent_at: '2026-11-09T01:02:03Z', media_kind: 'image', thumb_url: 'https://index.invalid/' + secret
+    }
       : searchHit(f.live, current)
   f.state[contract.key] = contract.key === 'searchAround'
     ? { before: [], anchor: f.hit, after: [], has_more_before: false, has_more_after: false }
-    : { data: [contract.key === 'searchAll' ? { result_type: 'message', sorted_at: f.hit.sent_at, message: f.hit } : f.hit],
-      pagination: { has_more: false, next_cursor: '' } }
+    : {
+      data: [contract.key === 'searchAll' ? { result_type: 'message', sorted_at: f.hit.sent_at, message: f.hit } : f.hit],
+      pagination: { has_more: false, next_cursor: '' }
+    }
   return f
 }
 
@@ -268,8 +280,10 @@ test('explicit broadcast requires requester admin but sendMessage does not requi
       f.state.members[0].role = botRole
       const result = await f.run('messages.notify', { text: 'Meeting starts', all: true }, 'human', topic)
       assert.equal(f.writes.length, 1)
-      assert.deepEqual(f.writes[0].body, { ...topic,
-        payload: { type: 1, content: 'Meeting starts\n@所有人 ', mention: { all: 1, humans: 1 } } })
+      assert.deepEqual(f.writes[0].body, {
+        ...topic,
+        payload: { type: 1, content: 'Meeting starts\n@所有人 ', mention: { all: 1, humans: 1 } }
+      })
       assert.equal(result.message_id, '9223372036854775807')
       assert.equal((await f.run('inspect')).broadcast_available, true)
     }
@@ -287,8 +301,12 @@ test('explicit broadcast requires requester admin but sendMessage does not requi
 test('targeted notifications mention only current members and send only the fixed route', async () => {
   const f = fixture()
   await f.run('messages.notify', { text: '@张三 hello', uids: ['human'] }, 'owner', topic)
-  assert.deepEqual(f.writes[0].body, { ...topic, payload: { type: 1, content: '@张三 hello\n@张三 ',
-    mention: { uids: ['human'], entities: [{ uid: 'human', offset: 10, length: 3 }] } } })
+  assert.deepEqual(f.writes[0].body, {
+    ...topic, payload: {
+      type: 1, content: '@张三 hello\n@张三 ',
+      mention: { uids: ['human'], entities: [{ uid: 'human', offset: 10, length: 3 }] }
+    }
+  })
   await denies(f.run('messages.notify', { text: 'No', uids: ['stranger'] }), 'mention_not_member')
   await denies(f.run('messages.notify', { text: 'No', all: true, uids: ['human'] }), 'invalid_arguments')
   assert.equal(f.writes.length, 1)
@@ -331,7 +349,7 @@ test('ordinary targeted mentions cannot inject broadcast flags, sentinel UIDs or
     assert.equal(f.writes.length, 0)
   }
   for (const args of [{ text: 'Notice', humans: true }, { text: 'Notice', entities: [] },
-    { text: 'Notice', uids: ['owner'], sender: 'owner' }, { text: 'Notice', uids: ['owner'], name: 'Forged' }]) {
+  { text: 'Notice', uids: ['owner'], sender: 'owner' }, { text: 'Notice', uids: ['owner'], name: 'Forged' }]) {
     const f = fixture()
     await denies(f.run('messages.notify', args), 'invalid_arguments')
     assert.equal(f.calls.length, 0)
@@ -405,8 +423,10 @@ test('PUT group/thread rules uses server bot_admin authorization independently o
   // legitimate server-granted bot_admin nor grant one from requester authority.
   assert.equal(f.state.members[0].role, 0)
   assert.deepEqual(await f.run('rules.edit', { content: '# New rules' }, 'owner', topic), { ok: true, version: 4 })
-  assert.deepEqual(f.writes[0], { path: root + '/md', body: { content: '# New rules' },
-    bodyString: '{"content":"# New rules"}', signal, method: 'PUT' })
+  assert.deepEqual(f.writes[0], {
+    path: root + '/md', body: { content: '# New rules' },
+    bodyString: '{"content":"# New rules"}', signal, method: 'PUT'
+  })
   await f.run('rules.edit', { content: '' }, 'admin') // group rules support clearing
   assert.equal(f.writes.at(-1).body.content, '')
   await f.run('thread.rules.edit', { content: '# Thread rules' }, 'owner', topic)
@@ -439,7 +459,7 @@ test('PUT group info changes only supplied name/notice, supports clearing notice
 
 test('server denial of bot_admin is explicit, redacted, and never retried or converted to success', async () => {
   for (const [op, args] of [['rules.edit', { content: '# New' }], ['group.edit', { notice: 'New' }],
-    ['thread.rules.edit', { content: '# New' }]]) {
+  ['thread.rules.edit', { content: '# New' }]]) {
     const f = fixture()
     f.state.members[0].role = 2 // group role cannot substitute for bot_admin
     f.state.intercept = call => {
@@ -478,8 +498,10 @@ test('DELETE thread requires both requester group authority and bot creator/grou
 })
 
 test('operations without an official bot-token endpoint fail explicitly and never make network requests', async () => {
-  const argumentsByOperation = { 'thread.rename': { name: 'New' },
-    'messages.react': { message_id: '1' }, 'messages.pin': { message_id: '1' }, 'messages.delete': { message_id: '1' } }
+  const argumentsByOperation = {
+    'thread.rename': { name: 'New' },
+    'messages.react': { message_id: '1' }, 'messages.pin': { message_id: '1' }, 'messages.delete': { message_id: '1' }
+  }
   const f = fixture()
   for (const entry of CHANNEL_API_OPERATIONS.filter(s => !s.available)) {
     await denies(f.run(entry.name, argumentsByOperation[entry.name], 'owner', topic), entry.unavailableReason)
@@ -491,10 +513,10 @@ test('operations without an official bot-token endpoint fail explicitly and neve
 test('history uses fixed exclusive sequence pagination and skips foreign, revoked, hidden or malformed content', async () => {
   const f = fixture()
   f.state.history = [message(), message({ message_id: '2', message_seq: 21, channel_id: OTHER }),
-    message({ message_id: '3', message_seq: 20, extra: { revoke: 1 } }),
-    message({ message_id: '4', message_seq: 19, payload: { type: 1, content: secret, visibles: ['bot'] } }),
-    message({ message_id: '5', message_seq: 18, payload: { type: 1, content: 'Wrong Space', space_id: 'elsewhere' } }),
-    message({ message_id: '6', message_seq: 17, payload: 'not-json' })]
+  message({ message_id: '3', message_seq: 20, extra: { revoke: 1 } }),
+  message({ message_id: '4', message_seq: 19, payload: { type: 1, content: secret, visibles: ['bot'] } }),
+  message({ message_id: '5', message_seq: 18, payload: { type: 1, content: 'Wrong Space', space_id: 'elsewhere' } }),
+  message({ message_id: '6', message_seq: 17, payload: 'not-json' })]
   const result = await f.run('messages.recent', { limit: 10, before_seq: 23 })
   assert.equal(result.messages.length, 1)
   assert.equal(result.messages[0].message_id, '9223372036854775806')
@@ -546,8 +568,12 @@ test('membership removal or admin demotion during target lookup prevents the sub
 
 test('search is fixed-route, bounded and reads actual messages before returning content', async () => {
   const f = fixture()
-  f.state.search = { data: [{ message_id: '9223372036854775806', message_seq: 22, sender_id: 'bot', sender_name: 'Assistant',
-    channel_id: G, snippet: secret }], pagination: { has_more: true, next_cursor: 'cursor-2' } }
+  f.state.search = {
+    data: [{
+      message_id: '9223372036854775806', message_seq: 22, sender_id: 'bot', sender_name: 'Assistant',
+      channel_id: G, snippet: secret
+    }], pagination: { has_more: true, next_cursor: 'cursor-2' }
+  }
   const result = await f.run('messages.search', { keyword: 'Original', limit: 1, cursor: 'cursor-1' })
   assert.equal(result.messages[0].text, 'Original')
   assert.ok(!JSON.stringify(result).includes(secret))
@@ -573,8 +599,10 @@ test('all reviewed searches use exact POST contracts and pinned group/thread/DM 
       assert.equal(posts.length, 1)
       assert.equal(posts[0].method, 'POST')
       assert.equal(posts[0].signal, signal)
-      assert.deepEqual(posts[0].body, { ...current, page_size: 2, filters, ...contract.args,
-        ...(!around && { cursor: 'opaque-page', sort: 'time_asc' }) })
+      assert.deepEqual(posts[0].body, {
+        ...current, page_size: 2, filters, ...contract.args,
+        ...(!around && { cursor: 'opaque-page', sort: 'time_asc' })
+      })
       const expectedRead = current.channel_type === 1 ? '/v1/bot/messages/person/human/100'
         : root + (current.channel_type === 5 ? '/threads/' + T : '') + '/messages/100'
       assert.equal(f.calls.filter(call => call.path === expectedRead).length, around ? 2 : 1)
@@ -596,15 +624,19 @@ test('all reviewed searches use exact POST contracts and pinned group/thread/DM 
 test('mixed search consumes tagged message/file hits and returns current edits, not indexed content', async () => {
   const contract = searchContracts[3], f = searchFixture(contract)
   f.live.message_extra = { content_edit: JSON.stringify({ type: 1, content: 'Edited current text' }) }
-  const file = message({ message_id: '101', message_seq: 11,
-    payload: { type: 8, name: 'Fresh.pdf', size: 123, url: 'chat/fresh.pdf' } })
+  const file = message({
+    message_id: '101', message_seq: 11,
+    payload: { type: 8, name: 'Fresh.pdf', size: 123, url: 'chat/fresh.pdf' }
+  })
   const image = message({ message_id: '102', message_seq: 12, payload: { type: 2, url: 'chat/image.png', name: 'Fresh.png' } })
   Object.assign(f.state.messages, { '101': file, '102': image })
-  f.state.searchAll = { data: [
-    { result_type: 'message', sorted_at: f.hit.sent_at, message: { ...f.hit, inner_messages: [{ snippet: secret }] } },
-    { result_type: 'file', sorted_at: f.hit.sent_at, file: { ...fileHit(file), ...route } },
-    { result_type: 'message', sorted_at: f.hit.sent_at, message: { ...searchHit(image), message_kind: 'image' } },
-  ], pagination: { has_more: true, next_cursor: 'next-page' } }
+  f.state.searchAll = {
+    data: [
+      { result_type: 'message', sorted_at: f.hit.sent_at, message: { ...f.hit, inner_messages: [{ snippet: secret }] } },
+      { result_type: 'file', sorted_at: f.hit.sent_at, file: { ...fileHit(file), ...route } },
+      { result_type: 'message', sorted_at: f.hit.sent_at, message: { ...searchHit(image), message_kind: 'image' } },
+    ], pagination: { has_more: true, next_cursor: 'next-page' }
+  }
   const result = await f.run(contract.op, { keyword: 'report', limit: 3, sort: 'relevance' })
   assert.deepEqual(result.messages.map(row => [row.message_id, row.result_type, row.type]),
     [['100', 'message', 1], ['101', 'file', 8], ['102', 'message', 2]])
@@ -621,11 +653,15 @@ test('mixed search consumes tagged message/file hits and returns current edits, 
 
 test('around uses its unwrapped per-side envelope, checks the anchor first, and preserves both paging flags', async () => {
   const contract = searchContracts[4], f = searchFixture(contract, topic)
-  const records = [98, 99, 101, 102].map(n => message({ message_id: String(n), message_seq: n,
-    ...topic, from_uid: 'human', payload: { type: 1, content: 'Verified ' + n } }))
+  const records = [98, 99, 101, 102].map(n => message({
+    message_id: String(n), message_seq: n,
+    ...topic, from_uid: 'human', payload: { type: 1, content: 'Verified ' + n }
+  }))
   for (const row of records) f.state.messages[row.message_id] = row
-  f.state.searchAround = { before: records.slice(0, 2).map(row => searchHit(row, topic)), anchor: f.hit,
-    after: records.slice(2).map(row => searchHit(row, topic)), has_more_before: true, has_more_after: true }
+  f.state.searchAround = {
+    before: records.slice(0, 2).map(row => searchHit(row, topic)), anchor: f.hit,
+    after: records.slice(2).map(row => searchHit(row, topic)), has_more_before: true, has_more_after: true
+  }
   // The upstream anchor lookup intentionally ignores sender/time filters.
   const result = await f.run(contract.op, { anchor_message_id: '100', limit: 2, filters: { sender_ids: ['human'] } }, 'human', topic)
   assert.deepEqual(result.before.map(row => row.message_id), ['98', '99'])
@@ -642,9 +678,9 @@ test('around uses its unwrapped per-side envelope, checks the anchor first, and 
 test('keyword or effective sender/time filters drive search/all; files/media may browse a bounded page', async () => {
   for (const contract of searchContracts.slice(0, 4)) {
     for (const filters of [{ sender_ids: ['former-member'] }, { sent_at_from: '2024-02-29' },
-      { sent_at_to: '2026-11-09' }, { sent_at_from: '2026-11-09', sent_at_to: '2026-11-08T16:00:00Z' },
-      { sent_at_from: '2026-11-09T23:59:59+08:00', sent_at_to: '2026-11-09' },
-      { sent_at_from: '2026-11-09T00:00:00.123456789Z', sent_at_to: '2026-11-09T00:00:00.9Z' }]) {
+    { sent_at_to: '2026-11-09' }, { sent_at_from: '2026-11-09', sent_at_to: '2026-11-08T16:00:00Z' },
+    { sent_at_from: '2026-11-09T23:59:59+08:00', sent_at_to: '2026-11-09' },
+    { sent_at_from: '2026-11-09T00:00:00.123456789Z', sent_at_to: '2026-11-09T00:00:00.9Z' }]) {
       const f = searchFixture(contract)
       await f.run(contract.op, { filters })
       const call = f.calls.find(call => call.path === contract.path)
@@ -694,10 +730,10 @@ test('search endpoint-specific schemas reject unsupported keyword/sort/cursor an
   for (const contract of searchContracts) {
     const invalid = contract.key === 'searchAround'
       ? [{ cursor: 'page' }, { sort: 'time_asc' }, { keyword: 'x' }, { anchor_message_id: '0' },
-        { anchor_message_id: '9223372036854775808' }, { anchor_message_id: 100 }]
+      { anchor_message_id: '9223372036854775808' }, { anchor_message_id: 100 }]
       : [{ sort: 'random' }, { cursor: 'x'.repeat(4097) }, { cursor: 5 }, { keyword: 'x'.repeat(65) },
-        ...(contract.key === 'searchMedia' ? [{ keyword: '' }, { keyword: 'photo' }, { sort: 'relevance' }]
-          : [{ keyword: '', sort: 'relevance', filters: { sender_ids: ['bot'] } }])]
+      ...(contract.key === 'searchMedia' ? [{ keyword: '' }, { keyword: 'photo' }, { sort: 'relevance' }]
+        : [{ keyword: '', sort: 'relevance', filters: { sender_ids: ['bot'] } }])]
     for (const patch of invalid) {
       const f = searchFixture(contract)
       await denies(f.run(contract.op, { ...contract.args, ...patch }), 'invalid_arguments')
@@ -740,9 +776,9 @@ test('search response envelopes and bounded pages fail closed instead of fabrica
 test('all search hit identities must be precise, unique and route-consistent before per-hit reads', async t => {
   for (const contract of searchContracts) await t.test(contract.op, async () => {
     for (const patch of [{ message_id: 100 }, { message_id: '0' }, { message_id: '9223372036854775808' },
-      { message_seq: 0 }, { message_seq: 0x100000000 }, { message_seq: '10' }, { sender_id: '' },
-      { sender_id: '../owner' }, { channel_id: OTHER }, { channel_id: topic.channel_id },
-      { channel_type: 1 }, { channel_type: null }]) {
+    { message_seq: 0 }, { message_seq: 0x100000000 }, { message_seq: '10' }, { sender_id: '' },
+    { sender_id: '../owner' }, { channel_id: OTHER }, { channel_id: topic.channel_id },
+    { channel_type: 1 }, { channel_type: null }]) {
       const f = searchFixture(contract)
       Object.assign(f.hit, patch)
       await denies(f.run(contract.op, contract.args), 'invalid_search_response')
@@ -758,7 +794,7 @@ test('all search hit identities must be precise, unique and route-consistent bef
 
 test('mixed discriminators and media types must match the actual upstream union contract', async () => {
   for (const bad of [{ result_type: 'other' }, { result_type: 'file' }, { result_type: 'message', message: null },
-    { result_type: 'message', message: {}, file: {} }, { result_type: 'file', file: {}, message: null }, null]) {
+  { result_type: 'message', message: {}, file: {} }, { result_type: 'file', file: {}, message: null }, null]) {
     const f = searchFixture(searchContracts[3])
     f.state.searchAll.data = [bad]
     await denies(f.run('messages.search_all', { keyword: 'x' }), 'invalid_search_response')
@@ -902,7 +938,7 @@ test('around returns only verified visible neighbors and fails closed on a misma
 test('around validates anchor identity, both arrays/flags, cross-wing duplicates and per-side bounds', async () => {
   const contract = searchContracts[4]
   for (const patch of [{ anchor: null }, { anchor: { message_id: '101' } }, { before: null }, { after: {} },
-    { has_more_before: 1 }, { has_more_after: undefined }, { data: {} }]) {
+  { has_more_before: 1 }, { has_more_after: undefined }, { data: {} }]) {
     const f = searchFixture(contract)
     if (Object.hasOwn(patch, 'data')) f.state.searchAround = patch
     else Object.assign(f.state.searchAround, patch)
@@ -926,9 +962,9 @@ test('around validates anchor identity, both arrays/flags, cross-wing duplicates
 test('all search operations retain requester/bot/Space/allowlist admission, including DM and child isolation', async t => {
   for (const contract of searchContracts) await t.test(contract.op, async () => {
     for (const mutate of [f => { f.state.members = f.state.members.filter(row => row.uid !== 'human') },
-      f => { f.state.members = f.state.members.filter(row => row.uid !== 'bot') },
-      f => { f.state.members[1].robot = 1 }, f => { f.state.members[1].status = 2 },
-      f => { f.state.groups[0].space_id = 'foreign' }]) {
+    f => { f.state.members = f.state.members.filter(row => row.uid !== 'bot') },
+    f => { f.state.members[1].robot = 1 }, f => { f.state.members[1].status = 2 },
+    f => { f.state.groups[0].space_id = 'foreign' }]) {
       const f = searchFixture(contract)
       mutate(f)
       await assert.rejects(f.run(contract.op, contract.args), ChannelApiError)
@@ -971,7 +1007,7 @@ test('membership loss during search or verification prevents even an empty/fully
 
 test('search errors keep safe status feedback and explain User Bot/backend requirements without retry', async t => {
   const failures = [[400, 'api_invalid_request'], [401, 'api_authentication_failed'], [403, 'api_permission_denied'],
-    [404, 'api_not_found'], [405, 'api_method_not_allowed'], [429, 'api_rate_limited'], [503, 'api_server_error']]
+  [404, 'api_not_found'], [405, 'api_method_not_allowed'], [429, 'api_rate_limited'], [503, 'api_server_error']]
   for (const contract of searchContracts) await t.test(contract.op, async () => {
     for (const [status, code] of failures) for (const thrown of [false, true]) {
       const f = searchFixture(contract)
@@ -1046,11 +1082,15 @@ test('search snapshots nested filters and trusted route before asynchronous acce
 
 test('maximum around window keeps verified Unicode text and bounded attachment metadata below 64 KiB', async () => {
   const contract = searchContracts[4], f = searchFixture(contract)
-  const rows = Array.from({ length: 21 }, (_, i) => message({ message_id: String(i + 90), message_seq: i + 1,
-    from_uid: 'u'.repeat(128), payload: { type: 14, content: [
-      ...[1, 2, 3].map(n => ({ type: 'file', url: 'chat/' + n + '.pdf', name: '😀'.repeat(100) + '.pdf', mime: 'application/pdf', size: 123 })),
-      { type: 'text', text: ('😀"\\\n').repeat(2000) },
-    ] } }))
+  const rows = Array.from({ length: 21 }, (_, i) => message({
+    message_id: String(i + 90), message_seq: i + 1,
+    from_uid: 'u'.repeat(128), payload: {
+      type: 14, content: [
+        ...[1, 2, 3].map(n => ({ type: 'file', url: 'chat/' + n + '.pdf', name: '😀'.repeat(100) + '.pdf', mime: 'application/pdf', size: 123 })),
+        { type: 'text', text: ('😀"\\\n').repeat(2000) },
+      ]
+    }
+  }))
   f.state.messages = Object.fromEntries(rows.map(row => [row.message_id, row]))
   const hits = rows.map(row => ({ ...searchHit(row), sender_name: '😀'.repeat(100) }))
   f.state.searchAround = { before: hits.slice(0, 10), anchor: hits[10], after: hits.slice(11), has_more_before: true, has_more_after: true }
@@ -1107,8 +1147,10 @@ test('bounded response and argument limits fail closed without pagination/retry 
 
 test('worst-case Unicode/escaped history snippets fit the mounted tool 64 KiB result limit', async () => {
   const f = fixture()
-  f.state.history = Array.from({ length: 50 }, (_, i) => message({ message_id: String(i + 1), message_seq: i + 1,
-    from_uid: 'u'.repeat(128), payload: { type: 1, content: ('😀"\\\n').repeat(2000) } }))
+  f.state.history = Array.from({ length: 50 }, (_, i) => message({
+    message_id: String(i + 1), message_seq: i + 1,
+    from_uid: 'u'.repeat(128), payload: { type: 1, content: ('😀"\\\n').repeat(2000) }
+  }))
   const result = await f.run('messages.recent', { limit: 50 })
   assert.equal(result.messages.length, 50)
   assert.ok(Buffer.byteLength(JSON.stringify(result), 'utf8') < 64 * 1024)
@@ -1117,7 +1159,7 @@ test('worst-case Unicode/escaped history snippets fit the mounted tool 64 KiB re
 
 test('HTTP error classes have safe actionable messages without copying the error body', async () => {
   for (const [status, code] of [[400, 'api_invalid_request'], [401, 'api_authentication_failed'], [403, 'api_permission_denied'],
-    [404, 'api_not_found'], [405, 'api_method_not_allowed'], [409, 'api_conflict'], [429, 'api_rate_limited'], [503, 'api_server_error']]) {
+  [404, 'api_not_found'], [405, 'api_method_not_allowed'], [409, 'api_conflict'], [429, 'api_rate_limited'], [503, 'api_server_error']]) {
     const f = fixture()
     f.state.intercept = () => { throw Object.assign(new Error(secret), { status, body: secret }) }
     await assert.rejects(f.run('inspect'), error => {
@@ -1147,7 +1189,7 @@ test('raw errors, server bodies, secrets, and abort reasons never escape; no aut
 })
 
 test('malformed identities, duplicate membership and unexpected envelopes are not permissions', async () => {
-  assert.throws(() => new ChannelApi({ request() {}, config: {} }), /invalid_channel_api_config/)
+  assert.throws(() => new ChannelApi({ request() { }, config: {} }), /invalid_channel_api_config/)
   const f = fixture()
   f.state.members.push({ ...f.state.members[1], role: 2 })
   await denies(f.run('inspect'), 'invalid_member_response')
@@ -1183,8 +1225,10 @@ test('Space search refuses blank/global overrides, removed requesters, missing S
     if (kind === 'bot') f.state.principals.human = 'user_bot'
     if (['oversized', 'duplicate'].includes(kind)) f.state.spaceMembers.push({ ...f.state.spaceMembers[0] })
     await denies(f.run('space.members.search', { keyword: 'Invited', limit: kind === 'oversized' ? 1 : 2 }),
-      { 'group-removed': 'requester_not_member', 'space-removed': 'api_not_found', bot: 'requester_not_allowed',
-        oversized: 'response_limit_exceeded', duplicate: 'invalid_member_response' }[kind])
+      {
+        'group-removed': 'requester_not_member', 'space-removed': 'api_not_found', bot: 'requester_not_allowed',
+        oversized: 'response_limit_exceeded', duplicate: 'invalid_member_response'
+      }[kind])
     assert.equal(f.writes.length, 0)
   }
 })
@@ -1210,7 +1254,7 @@ test('member mutations reject nonadmin requesters, empty/duplicate/injected UIDs
     const f = fixture()
     await denies(f.run(op, { uids: ['invitee'] }), 'requester_admin_required')
     for (const args of [{ uids: [] }, { uids: ['human', 'human'] }, { uids: ['../other'] },
-      { uids: ['human'], group_no: OTHER }, { uids: Array(11).fill('human') }]) {
+    { uids: ['human'], group_no: OTHER }, { uids: Array(11).fill('human') }]) {
       await denies(f.run(op, args, 'owner'), 'invalid_arguments')
     }
     assert.equal(f.writes.length, 0)
@@ -1229,7 +1273,7 @@ test('member mutations reject nonadmin requesters, empty/duplicate/injected UIDs
 
 test('member removal protects the bot, privileged targets and absent members before making a write', async () => {
   for (const [target, code] of [['bot', 'protected_member'], ['owner', 'protected_member'],
-    ['admin', 'protected_member'], ['invitee', 'target_not_member']]) {
+  ['admin', 'protected_member'], ['invitee', 'target_not_member']]) {
     const f = fixture()
     await denies(f.run('members.remove', { uids: [target] }, 'owner'), code)
     assert.equal(f.writes.length, 0)
@@ -1252,8 +1296,8 @@ test('member changes recheck requester and bot membership after target resolutio
 
 test('member APIs require actual acknowledgements and server bot_admin denial stays safe and actionable', async () => {
   for (const [op, key, ack] of [['members.add', 'addAck', { ok: true, added: 2 }],
-    ['members.add', 'addAck', { ok: true, added: 1, skipped_bots: ['stranger'] }],
-    ['members.remove', 'removeAck', { status: 200 }]]) {
+  ['members.add', 'addAck', { ok: true, added: 1, skipped_bots: ['stranger'] }],
+  ['members.remove', 'removeAck', { status: 200 }]]) {
     const f = fixture()
     f.state[key] = ack
     await denies(f.run(op, { uids: [op === 'members.add' ? 'invitee' : 'human'] }, 'owner'),
@@ -1323,8 +1367,10 @@ test('creation rejects cross-Space/nonhuman principals and owner or admission ch
       if (change === 'dm-revoked' && call.path.endsWith('/sync') && ++syncCount === 2) throw Object.assign(new Error(secret), { status: 403 })
     }
     await denies(f.run('groups.create', args, 'human', change === 'dm-revoked' ? dm : route),
-      { 'space-removed': 'api_not_found', bot: 'human_member_required', 'owner-changed': 'requester_owner_required',
-        'group-removed': 'requester_not_member', 'dm-revoked': 'api_permission_denied' }[change])
+      {
+        'space-removed': 'api_not_found', bot: 'human_member_required', 'owner-changed': 'requester_owner_required',
+        'group-removed': 'requester_not_member', 'dm-revoked': 'api_permission_denied'
+      }[change])
     assert.equal(f.writes.length, 0)
   }
 })
@@ -1332,7 +1378,7 @@ test('creation rejects cross-Space/nonhuman principals and owner or admission ch
 test('group creation never invents success or hides skipped members', async () => {
   const args = { name: 'New', uids: ['invitee'] }
   for (const ack of [{}, { group_no: G, name: 'Same' }, { group_no: 'https://evil.invalid', name: 'No' },
-    { group_no: OTHER, name: '' }]) {
+  { group_no: OTHER, name: '' }]) {
     const f = fixture()
     f.state.createAck = ack
     await denies(f.run('groups.create', args), 'mutation_unconfirmed')
@@ -1453,21 +1499,31 @@ test('read receipts reject foreign messages, removed requesters and absent ackno
 // (botMessageEdit, ResponseOK), pkg/richtext/plain.go, pkg/cardmsg/provenance.go;
 // openclaw-channel-octo 3cdb7e794ba40ae617fb0215177d1493dd26460a
 // src/api-fetch.ts editCardMessage/sendRichTextMessage and src/types.ts.
-const editManifest = { enabled: true, card_version: '1.5', profiles: ['octo/v1', 'octo/v2'],
+const editManifest = {
+  enabled: true, card_version: '1.5', profiles: ['octo/v1', 'octo/v2'],
   config: { card_enabled: true, display_enabled: true, interaction_enabled: true },
   elements: ['TextBlock', 'RichTextBlock', 'FactSet', 'ColumnSet', 'Table', 'Container', 'ActionSet'],
-  actions: ['Action.OpenUrl', 'Action.ToggleVisibility', 'Action.CopyToClipboard'] }
-const originalDisplay = () => ({ type: 17, profile: 'octo/v1', card_version: '1.5', render_profile: 'octo-chat/v1',
-  card: { type: 'AdaptiveCard', version: '1.5', body: [{ type: 'TextBlock', text: 'Original display', wrap: true }] }, plain: 'Original display' })
+  actions: ['Action.OpenUrl', 'Action.ToggleVisibility', 'Action.CopyToClipboard']
+}
+const originalDisplay = () => ({
+  type: 17, profile: 'octo/v1', card_version: '1.5', render_profile: 'octo-chat/v1',
+  card: { type: 'AdaptiveCard', version: '1.5', body: [{ type: 'TextBlock', text: 'Original display', wrap: true }] }, plain: 'Original display'
+})
 const originalRichtext = () => ({ type: 14, content: [{ type: 'text', text: 'Original richtext' }], plain: 'Original richtext' })
 const editContracts = [
-  { op: 'messages.edit_display_card', payload: originalDisplay, format: 'display_card',
-    args: { title: 'Updated', blocks: [{ type: 'facts', items: [{ label: 'State', value: 'Ready' }] }] } },
-  { op: 'messages.edit_richtext', payload: originalRichtext, format: 'richtext', args: { blocks: [
-    { type: 'text', text: 'Updated introduction' },
-    { type: 'image', url: 'https://example.com/image.png', width: 640, height: 480, size: 1024, name: 'Example.png' },
-    { type: 'text', text: 'Closing text' },
-  ] } },
+  {
+    op: 'messages.edit_display_card', payload: originalDisplay, format: 'display_card',
+    args: { title: 'Updated', blocks: [{ type: 'facts', items: [{ label: 'State', value: 'Ready' }] }] }
+  },
+  {
+    op: 'messages.edit_richtext', payload: originalRichtext, format: 'richtext', args: {
+      blocks: [
+        { type: 'text', text: 'Updated introduction' },
+        { type: 'image', url: 'https://example.com/image.png', width: 640, height: 480, size: 1024, name: 'Example.png' },
+        { type: 'text', text: 'Closing text' },
+      ]
+    }
+  },
 ]
 function editFixture(contract, current = route) {
   const f = fixture()
@@ -1497,8 +1553,10 @@ test('edits use exact official POST/JSON replacement and current DM/group/thread
     // Official DM physical peer ordering is not a caller-selected destination.
     if (current === dm) f.state.message.channel_id = 'bot@human'
     const receipt = await f.edit()
-    assert.deepEqual(receipt, { ok: true, message_id: f.editArgs.message_id, format: contract.format,
-      ...(contract.format === 'display_card' && { fallbackBlocks: [], requiresFinalSummary: true }) })
+    assert.deepEqual(receipt, {
+      ok: true, message_id: f.editArgs.message_id, format: contract.format,
+      ...(contract.format === 'display_card' && { fallbackBlocks: [], requiresFinalSummary: true })
+    })
     assert.ok(Buffer.byteLength(JSON.stringify(receipt)) < 512)
     assert.equal(f.writes.length, 1)
     const write = f.writes[0]
@@ -1529,16 +1587,18 @@ test('edit display negotiation matches send construction and refuses unavailable
     const f = editFixture(contract)
     f.state.cardProfile = { ...editManifest, elements: ['TextBlock'], actions: [], ...(limits && { limits }) }
     let sent
-    await sendDisplayCard({ route, args: contract.args, api: {
-      cardProfile: async () => f.state.cardProfile,
-      progressCard: async (_route, frame) => { sent = { type: 17, ...frame }; return '100' },
-    } })
+    await sendDisplayCard({
+      route, args: contract.args, api: {
+        cardProfile: async () => f.state.cardProfile,
+        progressCard: async (_route, frame) => { sent = { type: 17, ...frame }; return '100' },
+      }
+    })
     const receipt = await f.edit()
     assert.deepEqual(JSON.parse(f.writes[0].body.content_edit), sent)
     assert.ok(receipt.fallbackBlocks.includes('facts'))
   }
   for (const change of [{ enabled: false }, { config: { card_enabled: true, display_enabled: false } },
-    { profiles: ['octo/v2'] }, { card_version: '2.0' }, { elements: [] }, { limits: { max_payload_bytes: 1 } }]) {
+  { profiles: ['octo/v2'] }, { card_version: '2.0' }, { elements: [] }, { limits: { max_payload_bytes: 1 } }]) {
     const f = editFixture(contract)
     f.state.cardProfile = { ...editManifest, ...change }
     await denies(f.edit(), change.limits ? 'display_card_limits_exceeded' : 'display_card_unavailable')
@@ -1620,7 +1680,7 @@ test('live source is re-read: revocation, ownership, visibility and workflow cha
     [live => { live.from_uid = 'other' }, 'bot_message_required'],
     [live => { live.payload.visibles = ['other'] }, 'message_unavailable'],
     [live => { live.message_extra = { content_edit: JSON.stringify({ type: 17, profile: 'octo/v2', card: {} }) } },
-      contract.format === 'display_card' ? 'display_card_message_required' : 'richtext_message_required'],
+    contract.format === 'display_card' ? 'display_card_message_required' : 'richtext_message_required'],
   ]) {
     const f = editFixture(contract)
     let reads = 0
@@ -1639,7 +1699,7 @@ test('original and effective card frames must both be unmanaged v1 displays, eve
     card => { card.catalog_provenance = { producer: 'registry' } },
     card => { card.card.metadata = { octo: { template: { id: 'question' } } } },
     card => { card.transient = false }, card => { card.card_seq = 4 },
-    card => { card.card.body[0].text = 'DSH 回复进度' },
+    card => { card.card.body[0].text = '回复进度' },
     card => { card.card.body[0].text = 'DSH 等待你的回答（1/2）' },
     card => { card.card.body[0].text = 'DSH 提问回执' },
     card => { card.card.actions = [{ type: 'Action.Submit', data: { key: 'callback' } }] },
@@ -1698,10 +1758,10 @@ test('structured edits reject injected control fields and oversized/unsafe argum
   }
   const f = editFixture(editContracts[1])
   for (const blocks of [[], new Array(1), [{ type: 'text', text: '' }], [{ type: 'text', text: '中'.repeat(1334) }],
-    Array.from({ length: 3 }, () => ({ type: 'text', text: 'x'.repeat(3000) })),
-    [{ type: 'text', text: 'x', mention: { all: 1 } }], [{ type: 'image', url: 'https://example.com/a', width: 0, height: 2 }],
-    [{ type: 'image', url: 'https://example.com/a', width: 1, height: 2, size: 20971521 }],
-    [{ type: 'Action.Submit', text: 'Run' }]]) {
+  Array.from({ length: 3 }, () => ({ type: 'text', text: 'x'.repeat(3000) })),
+  [{ type: 'text', text: 'x', mention: { all: 1 } }], [{ type: 'image', url: 'https://example.com/a', width: 0, height: 2 }],
+  [{ type: 'image', url: 'https://example.com/a', width: 1, height: 2, size: 20971521 }],
+  [{ type: 'Action.Submit', text: 'Run' }]]) {
     f.editArgs.blocks = blocks
     await denies(f.edit(), 'invalid_richtext')
   }
@@ -1747,7 +1807,7 @@ test('edit acknowledgements are explicit; unknown outcomes never retry, fallback
       assert.equal(f.writes.length, 1)
     }
     for (const [status, code] of [[403, 'api_permission_denied'], [409, 'api_conflict'], [429, 'api_rate_limited'],
-      [500, 'mutation_unconfirmed'], [undefined, 'mutation_unconfirmed']]) {
+    [500, 'mutation_unconfirmed'], [undefined, 'mutation_unconfirmed']]) {
       const f = editFixture(contract)
       f.state.intercept = call => { if (call.path === '/v1/bot/message/edit') throw Object.assign(new Error(secret), { status }) }
       await denies(f.edit(), code)

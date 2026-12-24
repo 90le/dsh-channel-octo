@@ -10,7 +10,9 @@ window.__ModuleLoader__.load({
     const words = {
       settings: ['Octo 渠道', 'Octo channel'], shortcut: ['Octo 频道', 'Octo conversations'],
       subtitle: ['管理 Octo 机器人、消息规则和会话。', 'Manage your Octo bot, message rules and conversations.'],
-      account: ['Bot 账号', 'Bot account'], rules: ['消息规则', 'Message rules'], cli: ['Octo CLI', 'Octo CLI'], sessions: ['频道会话', 'Conversations'],
+      account: ['Bot 与规则', 'Bots & rules'], rules: ['消息规则', 'Message rules'],
+      proactive: ['主动推送', 'Proactive push'], ops: ['运维与体检', 'Ops & health'],
+      cli: ['生态与服务', 'Ecosystem & server'], sessions: ['频道会话', 'Conversations'],
       conversationType: ['会话类型', 'Conversation type'], assistants: ['助理', 'Assistants'],
       railNav: ['侧栏', 'Sidebar'], tasks: ['任务', 'Tasks'], openChannel: ['打开频道', 'Open channel'], mainArea: ['主区', 'Main area'],
       ungroupedTopics: ['未归组子区', 'Ungrouped topics'], advanced: ['高级设置', 'Advanced settings'],
@@ -159,7 +161,7 @@ window.__ModuleLoader__.load({
 .dsho-head,.dsho-account,.dsho-actions { justify-content:space-between; flex-wrap:wrap; }
 .dsho-head>div,.dsho-account>div { min-width:0; }
 .dsho-head p { margin-top:4px; }
-.dsho-nav { width:min(100%,440px); box-sizing:border-box; }
+.dsho-nav { width:min(100%,520px); box-sizing:border-box; }
 .dsho-filters { display:flex; flex-wrap:wrap; gap:4px; }
 .dsho-filters [aria-pressed="true"] { background:var(--dsho-soft); box-shadow:0 0 0 1px var(--dsho-edge); font-weight:650; }
 .dsho-panel,.dsho-form,.dsho-channels { display:grid; grid-template-columns:minmax(0,1fr); gap:12px; min-width:0; }
@@ -811,21 +813,38 @@ window.__ModuleLoader__.load({
         } }, t('copyOctoId'))
       }
 
-      function Assistants({ data, t }) {
+      function ProactivePanel({ account, version, t }) {
         const [View, setView] = useState(null)
         const [failed, setFailed] = useState(false)
         useEffect(() => {
           let stopped = false
-          const url = new URL(path + '/assistant-view.js', document.baseURI)
-          if (data.accountUiVersion) url.searchParams.set('v', data.accountUiVersion)
+          setFailed(false)
+          const url = new URL(path + '/proactive-view.js', document.baseURI)
+          if (version) url.searchParams.set('v', version)
           import(url.href).then(module => {
-            if (!stopped) setView(() => module.createAssistantView(React, primitives))
+            if (!stopped) setView(() => module.createProactiveView(React, primitives))
           }).catch(() => { if (!stopped) setFailed(true) })
           return () => { stopped = true }
-        }, [data.accountUiVersion])
+        }, [version])
         if (failed) return h(ErrorNotice, { t, message: t('unavailable') })
-        return View ? h(View, { data, request: api, publish: replaceSnapshot, refresh,
-          lang: locale()?.startsWith('zh') ? 'zh' : 'en' }) : hint(t('loading'))
+        return View ? h(View, { accountId: account?.id, request: api, lang: locale()?.startsWith?.('zh') ? 'zh' : 'en' }) : hint(t('loading'))
+      }
+
+      function OpsPanel({ account, version, t }) {
+        const [View, setView] = useState(null)
+        const [failed, setFailed] = useState(false)
+        useEffect(() => {
+          let stopped = false
+          setFailed(false)
+          const url = new URL(path + '/ops-view.js', document.baseURI)
+          if (version) url.searchParams.set('v', version)
+          import(url.href).then(module => {
+            if (!stopped) setView(() => module.createOpsView(React, primitives))
+          }).catch(() => { if (!stopped) setFailed(true) })
+          return () => { stopped = true }
+        }, [version])
+        if (failed) return h(ErrorNotice, { t, message: t('unavailable') })
+        return View ? h(View, { account, request: api, lang: locale()?.startsWith?.('zh') ? 'zh' : 'en' }) : hint(t('loading'))
       }
 
       function CliGuide({ version }) {
@@ -885,9 +904,13 @@ window.__ModuleLoader__.load({
         const [selected, setSelected] = useState('')
         const accounts = data.accounts ?? []
         const current = accounts.find(account => account.id === selected) ?? accounts[0]
-        const sections = ['account', 'rules', 'cli']
+        const sections = ['account', 'proactive', 'ops', 'cli']
         const panel = (key, content) => h('div', { id: 'dsho-panel-' + key, role: 'tabpanel',
           'aria-labelledby': 'dsho-tab-' + key, hidden: page !== key, key }, content)
+        const botPicker = accounts.length > 1 && h('div', { className: 'dsho-field' },
+          h('label', { htmlFor: 'dsho-select-account' }, t('selectedBot')),
+          h('select', { id: 'dsho-select-account', value: current?.id ?? '', onChange: e => setSelected(e.target.value) },
+            ...accounts.map(account => h('option', { key: account.id, value: account.id }, account.label))))
         return h('div', { className: 'dsho-root', 'data-octo-settings': true },
           h('header', { className: 'dsho-head' }, h('div', null, h('h2', null, t('settings')), hint(t('subtitle'))),
             h(Button, { type: 'button', size: 'sm', variant: 'outline', onClick: () => {
@@ -897,17 +920,20 @@ window.__ModuleLoader__.load({
           h(SegmentedTabs, { className: 'dsho-nav', label: t('nav'), value: page, onChange: setPage,
             items: sections.map(key => ({ value: key, label: t(key), id: 'dsho-tab-' + key, panelId: 'dsho-panel-' + key })) }),
           data.error && h(ErrorNotice, { t, action: refresh, message: t(data.error) || t('unavailable') }),
-          panel('account', h(Account, { data, t, current, choose: setSelected })),
-          data.server && h('div', { hidden: page !== 'account' }, h(ServerSettings, { data, t })),
-          panel('rules',
-            h('div', { className: 'dsho-panel' },
-              accounts.length > 1 && h('div', { className: 'dsho-field' },
-                h('label', { htmlFor: 'dsho-select-account' }, t('selectedBot')),
-                h('select', { id: 'dsho-select-account', value: current?.id ?? '', onChange: e => setSelected(e.target.value) },
-                  ...accounts.map(account => h('option', { key: account.id, value: account.id }, account.label)))),
-              current?.config ? h(Config, { key: current.id, config: current.config, revision: current.revision, accountId: current.id, t })
-                : h(Empty, { title: t('notConfigured'), note: t('deployHint') }))),
-          panel('cli', page === 'cli' && h(CliGuide, { version: data.accountUiVersion })))
+          panel('account', h('div', { className: 'dsho-panel' },
+            h(Account, { data, t, current, choose: setSelected }),
+            botPicker,
+            current?.config ? h(Config, { key: current.id, config: current.config, revision: current.revision, accountId: current.id, t })
+              : h(Empty, { title: t('notConfigured'), note: t('deployHint') }))),
+          panel('proactive', page === 'proactive' && h('div', { className: 'dsho-panel' },
+            botPicker,
+            h(ProactivePanel, { account: current, version: data.accountUiVersion, t }))),
+          panel('ops', page === 'ops' && h('div', { className: 'dsho-panel' },
+            botPicker,
+            h(OpsPanel, { account: current, version: data.accountUiVersion, t }))),
+          panel('cli', page === 'cli' && h('div', { className: 'dsho-panel' },
+            h(CliGuide, { version: data.accountUiVersion }),
+            data.server && h(ServerSettings, { data, t }))))
       }
       function ChannelShortcut({ wide }) {
         const t = useT()

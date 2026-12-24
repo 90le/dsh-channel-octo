@@ -32,12 +32,66 @@ function wait(promise, signal) {
   })
 }
 
+export function resolveAgentPreset(ctx, requestedPreset) {
+  const normalized = typeof requestedPreset === 'string' ? requestedPreset.trim() : ''
+  if (normalized && normalized !== 'octo-text') return normalized
+  return ctx?.agentPresets?.defaultId || 'standard'
+}
+
 export class DshHost {
   #borrowed = new WeakMap()
   constructor(ctx, cwd, timeoutMs, profile = {}) {
     Object.assign(this, { ctx, cwd, timeoutMs, profile })
   }
   exists(sessionId, signal) { return sessionExists(this.ctx, sessionId, signal) }
+
+  async transcribeAudio(file, signal) {
+    if (!file?.bytes || !(file.bytes instanceof Uint8Array) || !file.bytes.byteLength) return ''
+    const stt = this.ctx?.get?.('speechToText') ?? this.ctx?.get?.('speech')
+    const fn = typeof stt?.transcribe === 'function' ? stt.transcribe.bind(stt)
+      : typeof stt?.recognize === 'function' ? stt.recognize.bind(stt) : undefined
+    if (!fn) return ''
+    const result = await fn({ audio: file.bytes, bytes: file.bytes, mime: file.mime, filename: file.name, signal })
+    const text = typeof result === 'string' ? result : result?.text
+    return typeof text === 'string' ? text.trim() : ''
+  }
+
+  async answerContinuedQuestion(sessionId, callId, answer) {
+    const api = this.ctx?.get?.('userQuestions')
+    const agent = this.ctx?.agents?.get?.(sessionId)
+    if (!api?.answer || !agent) return false
+    return api.answer(agent, callId, answer)
+  }
+
+  async compactSession(sessionId, signal, overrideProfile) {
+    const compaction = this.ctx?.get?.('compaction')
+    if (!compaction || (typeof compaction.compactManual !== 'function' && typeof compaction.compactIfNeeded !== 'function')) {
+      return { ok: false, reason: 'compaction_unavailable' }
+    }
+    const existing = this.ctx?.agents?.get?.(sessionId)
+    let agent = existing, handle
+    try {
+      if (!agent) {
+        if (!this.ctx?.agents?.resume) return { ok: false, reason: 'session_not_found' }
+        const agentOptions = this.modelSelection(overrideProfile)
+        handle = await this.ctx.agents.resume({ resumeSessionId: sessionId, agentOptions, signal })
+        agent = handle.agent
+      }
+      if (agent.status && agent.status !== 'idle') return { ok: false, reason: 'session_busy' }
+      const result = typeof compaction.compactManual === 'function'
+        ? await compaction.compactManual(agent, signal)
+        : await compaction.compactIfNeeded(agent, 'pressure', signal)
+      await this.ctx.sessions?.flush?.(agent.session)
+      return { ok: true, compacted: result != null, result }
+    } catch (error) {
+      if (error?.name === 'ManualCompactionError' || error?.code === 'busy') {
+        return { ok: false, reason: error.code || 'busy' }
+      }
+      return { ok: false, reason: 'compaction_failed' }
+    } finally {
+      if (handle) await handle.dispose?.().catch(() => {})
+    }
+  }
 
   modelSelection(overrideProfile) {
     const profile = overrideProfile?.provider && overrideProfile?.model ? overrideProfile : this.profile
@@ -86,10 +140,11 @@ export class DshHost {
     extras.onTurnSnapshot?.(turnSnapshot)
     const soul = turnSnapshot.sections.soul
     const budgetedHistory = turnSnapshot.sections.groupHistory
-    const chosen = (typeof channelConfig?.agentPreset === 'string' && channelConfig.agentPreset)
+    const requestedPreset = (typeof channelConfig?.agentPreset === 'string' && channelConfig.agentPreset)
       ? channelConfig.agentPreset
-      : (this.profile.agentPreset ?? 'octo-text')
-    const preset = permission && chosen === 'octo-text' ? 'standard' : chosen
+      : (this.profile.agentPreset ?? '')
+    const usesDefaultPreset = !requestedPreset || requestedPreset === 'octo-text'
+    const preset = resolveAgentPreset(ctx, requestedPreset)
     const applyPermission = (agent) => {
       if (!permission) return
       const service = ctx.get?.('permissionPresets')
@@ -255,7 +310,9 @@ export class DshHost {
         }
       }
       if (!handle) {
-        if (agent.session?.header?.cwd !== this.cwd || ctx.agentPresets.composedPreset?.(agent.ctx) !== preset) {
+        const composed = ctx.agentPresets.composedPreset?.(agent.ctx)
+        const presetMatches = composed === preset || (usesDefaultPreset && composed === 'octo-text')
+        if (agent.session?.header?.cwd !== this.cwd || !presetMatches) {
           throw new Error('session_preset_conflict')
         }
         borrowed = agent

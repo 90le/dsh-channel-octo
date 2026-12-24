@@ -34,28 +34,28 @@ test('child wait and resumed work keep one live card with heartbeat until final 
 })
 
 test('live host tool events preserve purpose, identity and cause while heartbeat changes only total time', async t => {
- const tick=clock(t), f=fixture({profile:()=>compact}), events=createProgressEvents()
- const h=f.progress.start(job,'auto',new AbortController().signal,undefined,undefined,'all')
- h.trace(events.extract({type:'tool/call',data:{callId:'fetch',name:'web_fetch',arguments:JSON.stringify({description:'查阅插件安装说明',url:'https://private.invalid?token=PRIVATE'})}}))
- await tick(450)
- const before=f.calls.at(-1).frame
- assert.match(JSON.stringify(before.card),/查阅插件安装说明/)
- assert.match(JSON.stringify(before.card),/工具：web_fetch/)
- await tick(5000)
- const after=f.calls.at(-1).frame
- assert.notEqual(after.plain,before.plain)
- assert.deepEqual(localCard(after.card).byId.get('dsh_progress_details'),localCard(before.card).byId.get('dsh_progress_details'))
- h.trace(events.extract({type:'tool/result',data:{message:{toolCallId:'fetch',isError:true,content:[{type:'text',text:'PRIVATE OUTPUT'}]},error:{code:'unavailable',reason:'provider not configured PRIVATE'}}}))
- h.trace(events.extract({type:'tool/call',data:{callId:'custom',name:'custom_lookup',arguments:'{}'}}))
- await tick(800)
- const json=JSON.stringify(f.calls.at(-1).frame.card)
- assert.match(json,/服务配置缺失，暂时无法执行/)
- assert.match(json,/custom_lookup/)
- assert.doesNotMatch(json,/调用工具|耗时|PRIVATE|private/)
- await h.finish('error')
- const count=f.calls.length
- await tick(10000)
- assert.equal(f.calls.length,count)
+  const tick = clock(t), f = fixture({ profile: () => compact }), events = createProgressEvents()
+  const h = f.progress.start(job, 'auto', new AbortController().signal, undefined, undefined, 'all')
+  h.trace(events.extract({ type: 'tool/call', data: { callId: 'fetch', name: 'web_fetch', arguments: JSON.stringify({ description: '查阅插件安装说明', url: 'https://private.invalid?token=PRIVATE' }) } }))
+  await tick(450)
+  const before = f.calls.at(-1).frame
+  assert.match(JSON.stringify(before.card), /查阅插件安装说明/)
+  assert.match(JSON.stringify(before.card), /工具：web_fetch/)
+  await tick(5000)
+  const after = f.calls.at(-1).frame
+  assert.notEqual(after.plain, before.plain)
+  assert.deepEqual(localCard(after.card).byId.get('dsh_progress_details'), localCard(before.card).byId.get('dsh_progress_details'))
+  h.trace(events.extract({ type: 'tool/result', data: { message: { toolCallId: 'fetch', isError: true, content: [{ type: 'text', text: 'PRIVATE OUTPUT' }] }, error: { code: 'unavailable', reason: 'provider not configured PRIVATE' } } }))
+  h.trace(events.extract({ type: 'tool/call', data: { callId: 'custom', name: 'custom_lookup', arguments: '{}' } }))
+  await tick(800)
+  const json = JSON.stringify(f.calls.at(-1).frame.card)
+  assert.match(json, /服务配置缺失，暂时无法执行/)
+  assert.match(json, /custom_lookup/)
+  assert.doesNotMatch(json, /调用工具|耗时|PRIVATE|private/)
+  await h.finish('error')
+  const count = f.calls.length
+  await tick(10000)
+  assert.equal(f.calls.length, count)
 })
 const ref = { id: 'ai.reasoning-process', version: '0.4.1' }
 const display = {
@@ -65,9 +65,11 @@ const display = {
 const template = {
   ...display,
   config: { ...display.config, reasoning_enabled: true, reasoning_template_ref: ref },
-  templating: { supported: true, templates: [
-    { ...ref, views: [{ states: ['reasoning', 'answering', 'completed', 'stopped', 'error'] }] },
-  ] },
+  templating: {
+    supported: true, templates: [
+      { ...ref, views: [{ states: ['reasoning', 'answering', 'completed', 'stopped', 'error'] }] },
+    ]
+  },
 }
 const compact = { ...template, elements: ['TextBlock', 'Container', 'ColumnSet', 'Image'], actions: ['Action.ToggleVisibility'] }
 const labels = {
@@ -83,7 +85,7 @@ function clock(t) {
   }
 }
 
-function fixture({ profile = () => template, create = () => '456', edit = () => {} } = {}) {
+function fixture({ profile = () => template, create = () => '456', edit = () => { } } = {}) {
   const calls = [], logs = []
   const api = {
     cardProfile() { calls.push({ type: 'profile' }); return profile() },
@@ -185,12 +187,14 @@ test('an explicit stop ends a created progress card using the still-authorized s
 test('type-17 template shows queued, running, responding and confirmed completion', async t => {
   const tick = clock(t)
   const requests = []
-  const api = new OctoClient({ apiBase: 'http://127.0.0.1', token: 'test-only', fetchImpl: async (url, init) => {
-    const path = new URL(url).pathname
-    requests.push([path, init.body && JSON.parse(init.body)])
-    if (path === '/v1/bot/card/profile') return Response.json(template)
-    return Response.json({ message_id: '456' })
-  } })
+  const api = new OctoClient({
+    apiBase: 'http://127.0.0.1', token: 'test-only', fetchImpl: async (url, init) => {
+      const path = new URL(url).pathname
+      requests.push([path, init.body && JSON.parse(init.body)])
+      if (path === '/v1/bot/card/profile') return Response.json(template)
+      return Response.json({ message_id: '456' })
+    }
+  })
   const handle = new Progress(api, assert.fail).start(job, 'auto', new AbortController().signal)
 
   await tick(450)
@@ -222,8 +226,10 @@ test('type-17 template shows queued, running, responding and confirmed completio
 test('coalesces a burst during creation and serializes finalization with the in-flight edit', async t => {
   const tick = clock(t)
   const creating = Promise.withResolvers(), editing = Promise.withResolvers()
-  const { calls, progress } = fixture({ create: () => creating.promise,
-    edit: frame => frame.state === 'answering' ? editing.promise : undefined })
+  const { calls, progress } = fixture({
+    create: () => creating.promise,
+    edit: frame => frame.state === 'answering' ? editing.promise : undefined
+  })
   const handle = progress.start(job, 'auto', new AbortController().signal)
   await tick(450)
   handle.stage('running')
@@ -250,9 +256,11 @@ test('coalesces a burst during creation and serializes finalization with the in-
 test('a rate-limited edit resumes with the latest phase at Retry-After without a new event', async t => {
   const tick = clock(t)
   let attempts = 0
-  const { calls, progress } = fixture({ edit() {
-    if (++attempts === 1) throw new OctoError('http_429', 429, 7400)
-  } })
+  const { calls, progress } = fixture({
+    edit() {
+      if (++attempts === 1) throw new OctoError('http_429', 429, 7400)
+    }
+  })
   const handle = progress.start(job, 'auto', new AbortController().signal)
   await tick(450)
   handle.stage('running')
@@ -294,9 +302,11 @@ test('retries rate-limited profile and card creation without typing during coold
 test('a terminal retry keeps the same payload and sequence and never replays a transient edit', async t => {
   const tick = clock(t)
   let attempts = 0
-  const { calls, progress } = fixture({ edit() {
-    if (++attempts === 1) throw new OctoError('http_429', 429, 5000)
-  } })
+  const { calls, progress } = fixture({
+    edit() {
+      if (++attempts === 1) throw new OctoError('http_429', 429, 5000)
+    }
+  })
   const handle = progress.start(job, 'auto', new AbortController().signal)
   await tick(450)
   handle.stage('running')
@@ -333,9 +343,11 @@ test('a long cooldown leaves finish best effort and also applies to other handle
 
 test('an uncertain card create falls back to typing instead of risking a duplicate card', async t => {
   const tick = clock(t)
-  const { calls, logs, progress } = fixture({ create() {
-    throw new OctoError('sensitive server response', 503)
-  } })
+  const { calls, logs, progress } = fixture({
+    create() {
+      throw new OctoError('sensitive server response', 503)
+    }
+  })
   const handle = progress.start(job, 'auto', new AbortController().signal)
   await tick(450)
   handle.stage('running')
@@ -413,7 +425,7 @@ test('compact progress keeps three visible lines, resets each frame, and edits t
   assert.equal(root.bleed, true)
   assert.equal(root.spacing, 'None')
   assert.equal(body.filter(row => row.isVisible !== false).length, 3)
-  assert.equal(body[0].columns[0].items[0].text, 'DSH 回复进度')
+  assert.equal(body[0].columns[0].items[0].text, '回复进度')
   assert.equal(body[1].text, labels.running)
   assert.match(body[2].text, /^已用时 /)
   assert.equal(body[0].selectAction, undefined, 'bulk control has no enclosing click handler')
@@ -591,10 +603,12 @@ test('idle cards refresh every five seconds, while questions and completion upda
 // uncertainty still follows the existing no-duplicate typing fallback test.
 test('a rejected compact card falls back to a basic card and continues editing it', async t => {
   const tick = clock(t); let attempts = 0
-  const f = fixture({ profile: () => compact, create: () => {
-    if (++attempts === 1) throw new OctoError('http_400', 400)
-    return '456'
-  } })
+  const f = fixture({
+    profile: () => compact, create: () => {
+      if (++attempts === 1) throw new OctoError('http_400', 400)
+      return '456'
+    }
+  })
   const handle = f.progress.start(job, 'auto', new AbortController().signal)
   await tick(450); await tick(1)
   const creates = f.calls.filter(c => c.type === 'create')
@@ -611,107 +625,107 @@ test('a rejected compact card falls back to a basic card and continues editing i
 test('long runs use one bounded card, retain failures, and omit final body', async t => {
   const tick = clock(t), f = fixture({ profile: () => compact })
   const h = f.progress.start(job, 'auto', new AbortController().signal)
-  for (let i=0;i<180;i++) {
-    h.trace({kind:'note',text:'先检查项目 '+i})
-    h.trace({kind:'tool-start',id:''+i,name:'read',title:'检查项目 '+i})
-    h.trace({kind:'tool-end',id:''+i,failed:i===0,summary:i===0?'退出码：2':'返回数量：1'})
+  for (let i = 0; i < 180; i++) {
+    h.trace({ kind: 'note', text: '先检查项目 ' + i })
+    h.trace({ kind: 'tool-start', id: '' + i, name: 'read', title: '检查项目 ' + i })
+    h.trace({ kind: 'tool-end', id: '' + i, failed: i === 0, summary: i === 0 ? '退出码：2' : '返回数量：1' })
   }
-  h.trace({kind:'note',text:'FINAL_BODY_ONLY | full answer | table'})
+  h.trace({ kind: 'note', text: 'FINAL_BODY_ONLY | full answer | table' })
   await tick(450)
-  assert.equal(await h.finish('completed'),true)
-  assert.equal(f.calls.filter(c=>c.type==='create').length,1)
-  const frame=f.calls.at(-1).frame, serialized=JSON.stringify(frame)
-  assert.match(serialized,/检查项目 0/)
-  assert.match(serialized,/检查项目 179/)
-  assert.match(serialized,/已收拢/)
-  assert.doesNotMatch(serialized,/FINAL_BODY_ONLY|工具返回不等于|已进入|第 1 步|第 2 页/)
-  assert.ok(elements(frame.card).length<200)
-  assert.equal(frame.card.body[0].items[1].color,'Good', 'recovered tool failures do not recolor final success')
+  assert.equal(await h.finish('completed'), true)
+  assert.equal(f.calls.filter(c => c.type === 'create').length, 1)
+  const frame = f.calls.at(-1).frame, serialized = JSON.stringify(frame)
+  assert.match(serialized, /检查项目 0/)
+  assert.match(serialized, /检查项目 179/)
+  assert.match(serialized, /已收拢/)
+  assert.doesNotMatch(serialized, /FINAL_BODY_ONLY|工具返回不等于|已进入|第 1 步|第 2 页/)
+  assert.ok(elements(frame.card).length < 200)
+  assert.equal(frame.card.body[0].items[1].color, 'Good', 'recovered tool failures do not recolor final success')
   localCard(frame.card).click('dsh_progress_all_open')
 })
 
-test('late parallel results update the same card and stopped operations are not called complete', async t=>{
- const tick=clock(t), f=fixture({profile:()=>compact})
- const h=f.progress.start(job,'auto',new AbortController().signal)
- for(let i=0;i<4;i++)h.trace({kind:'tool-start',id:''+i,name:'read',title:'检查 '+i})
- await tick(450)
- h.trace({kind:'tool-end',id:'0',summary:'返回数量：1'})
- await h.finish('stopped',{interrupted:true})
- const frame=f.calls.at(-1).frame
- assert.match(JSON.stringify(frame),/返回数量：1/)
- assert.match(JSON.stringify(frame),/已停止/)
- assert.equal(f.calls.filter(c=>c.type==='create').length,1)
+test('late parallel results update the same card and stopped operations are not called complete', async t => {
+  const tick = clock(t), f = fixture({ profile: () => compact })
+  const h = f.progress.start(job, 'auto', new AbortController().signal)
+  for (let i = 0; i < 4; i++)h.trace({ kind: 'tool-start', id: '' + i, name: 'read', title: '检查 ' + i })
+  await tick(450)
+  h.trace({ kind: 'tool-end', id: '0', summary: '返回数量：1' })
+  await h.finish('stopped', { interrupted: true })
+  const frame = f.calls.at(-1).frame
+  assert.match(JSON.stringify(frame), /返回数量：1/)
+  assert.match(JSON.stringify(frame), /已停止/)
+  assert.equal(f.calls.filter(c => c.type === 'create').length, 1)
 })
 
-test('many failures stay within one card and disclose omitted failures', async t=>{
- const tick=clock(t), f=fixture({profile:()=>compact})
- const h=f.progress.start(job,'auto',new AbortController().signal)
- for(let i=0;i<180;i++) {
-  h.trace({kind:'tool-start',id:''+i,name:'read'})
-  h.trace({kind:'tool-end',id:''+i,failed:true})
- }
- await tick(450);await h.finish('error')
- assert.equal(f.calls.filter(c=>c.type==='create').length,1)
- assert.match(JSON.stringify(f.calls.at(-1).frame),/172 条未成功操作/)
- assert.ok(elements(f.calls.at(-1).frame.card).length<200)
+test('many failures stay within one card and disclose omitted failures', async t => {
+  const tick = clock(t), f = fixture({ profile: () => compact })
+  const h = f.progress.start(job, 'auto', new AbortController().signal)
+  for (let i = 0; i < 180; i++) {
+    h.trace({ kind: 'tool-start', id: '' + i, name: 'read' })
+    h.trace({ kind: 'tool-end', id: '' + i, failed: true })
+  }
+  await tick(450); await h.finish('error')
+  assert.equal(f.calls.filter(c => c.type === 'create').length, 1)
+  assert.match(JSON.stringify(f.calls.at(-1).frame), /172 条未成功操作/)
+  assert.ok(elements(f.calls.at(-1).frame.card).length < 200)
 })
 
 
 test('tool count and visual hierarchy distinguish titles, summaries and details without duplicate status', async t => {
- const tick=clock(t),f=fixture({profile:()=>compact})
- const h=f.progress.start(job,'auto',new AbortController().signal)
- h.trace({kind:'note',text:'先检查配置。'})
- h.trace({kind:'tool-start',id:'a',name:'read',title:'检查配置'})
- h.trace({kind:'tool-end',id:'a'})
- await tick(450); await h.finish('completed')
- const frame=f.calls.at(-1).frame, all=elements(frame.card)
- assert.match(frame.plain,/1 次工具/)
- const title=all.find(x=>x.type==='TextBlock' && x.text==='检查配置')
- const note=all.find(x=>x.type==='TextBlock' && x.text==='分析摘要')
- assert.equal(title.weight,'Bolder');assert.equal(note.size,'Small');assert.equal(note.isSubtle,true)
- const local=localCard(frame.card)
- const toolDetail=local.byId.get('dsh_progress_item_2_details')
- assert.doesNotMatch(JSON.stringify(toolDetail),/已完成|执行中/)
- assert.equal(toolDetail.items[0].columns[0].width,'16px')
- assert.equal(toolDetail.items[0].columns[1].items[0].size,'Small')
- local.click('dsh_progress_all_open');local.click('dsh_progress_all_close')
+  const tick = clock(t), f = fixture({ profile: () => compact })
+  const h = f.progress.start(job, 'auto', new AbortController().signal)
+  h.trace({ kind: 'note', text: '先检查配置。' })
+  h.trace({ kind: 'tool-start', id: 'a', name: 'read', title: '检查配置' })
+  h.trace({ kind: 'tool-end', id: 'a' })
+  await tick(450); await h.finish('completed')
+  const frame = f.calls.at(-1).frame, all = elements(frame.card)
+  assert.match(frame.plain, /1 次工具/)
+  const title = all.find(x => x.type === 'TextBlock' && x.text === '检查配置')
+  const note = all.find(x => x.type === 'TextBlock' && x.text === '分析摘要')
+  assert.equal(title.weight, 'Bolder'); assert.equal(note.size, 'Small'); assert.equal(note.isSubtle, true)
+  const local = localCard(frame.card)
+  const toolDetail = local.byId.get('dsh_progress_item_2_details')
+  assert.doesNotMatch(JSON.stringify(toolDetail), /已完成|执行中/)
+  assert.equal(toolDetail.items[0].columns[0].width, '16px')
+  assert.equal(toolDetail.items[0].columns[1].items[0].size, 'Small')
+  local.click('dsh_progress_all_open'); local.click('dsh_progress_all_close')
 })
 
 
 test('per-task expansion survives waiting states and every terminal state collapses all sections', async t => {
- const tick=clock(t)
- for (const expansion of ['collapsed','list','all']) for (const outcome of ['completed','error','stopped','timeout']) {
-  const f=fixture({profile:()=>compact}), task=new AbortController(), terminal=new AbortController()
-  const h=f.progress.start(job,'auto',task.signal,undefined,terminal.signal,expansion)
-  h.trace({kind:'tool-start',id:'one',name:'read'})
-  await tick(450)
-  const check=()=>{
-   const local=localCard(f.calls.at(-1).frame.card)
-   local.expanded('dsh_progress',expansion!=='collapsed')
-   local.expanded('dsh_progress_item_1',expansion==='all')
-   assert.equal(local.byId.get('dsh_progress_all_close').isVisible,expansion==='all')
+  const tick = clock(t)
+  for (const expansion of ['collapsed', 'list', 'all']) for (const outcome of ['completed', 'error', 'stopped', 'timeout']) {
+    const f = fixture({ profile: () => compact }), task = new AbortController(), terminal = new AbortController()
+    const h = f.progress.start(job, 'auto', task.signal, undefined, terminal.signal, expansion)
+    h.trace({ kind: 'tool-start', id: 'one', name: 'read' })
+    await tick(450)
+    const check = () => {
+      const local = localCard(f.calls.at(-1).frame.card)
+      local.expanded('dsh_progress', expansion !== 'collapsed')
+      local.expanded('dsh_progress_item_1', expansion === 'all')
+      assert.equal(local.byId.get('dsh_progress_all_close').isVisible, expansion === 'all')
+    }
+    check()
+    h.trace({ kind: 'question-open' }); await tick(800); check()
+    h.trace({ kind: 'question-closed' }); h.stage('approval'); await tick(800); check()
+    if (outcome === 'stopped') task.abort()
+    await h.finish(outcome === 'timeout' ? 'error' : outcome, { interrupted: outcome === 'stopped', detail: outcome === 'timeout' ? '处理超时' : undefined })
+    const local = localCard(f.calls.at(-1).frame.card)
+    local.expanded('dsh_progress', false); local.expanded('dsh_progress_item_1', false)
+    assert.equal(local.byId.get('dsh_progress_all_close').isVisible, false)
+    assert.equal(f.calls.filter(c => c.type === 'create').length, 1)
   }
-  check()
-  h.trace({kind:'question-open'});await tick(800);check()
-  h.trace({kind:'question-closed'});h.stage('approval');await tick(800);check()
-  if(outcome==='stopped')task.abort()
-  await h.finish(outcome==='timeout'?'error':outcome,{interrupted:outcome==='stopped',detail:outcome==='timeout'?'处理超时':undefined})
-  const local=localCard(f.calls.at(-1).frame.card)
-  local.expanded('dsh_progress',false);local.expanded('dsh_progress_item_1',false)
-  assert.equal(local.byId.get('dsh_progress_all_close').isVisible,false)
-  assert.equal(f.calls.filter(c=>c.type==='create').length,1)
- }
 })
 
-test('simultaneous Bots keep their own card expansion and registry fallback collapses on completion', async t=>{
- const tick=clock(t),a=fixture({profile:()=>compact}),b=fixture({profile:()=>compact})
- const first=a.progress.start(job,'auto',new AbortController().signal,undefined,undefined,'all')
- const second=b.progress.start(job,'auto',new AbortController().signal,undefined,undefined,'collapsed')
- await tick(450)
- localCard(a.calls.at(-1).frame.card).expanded('dsh_progress',true)
- localCard(b.calls.at(-1).frame.card).expanded('dsh_progress',false)
- await first.finish('completed');await second.finish('completed')
- const f=fixture(),h=f.progress.start(job,'auto',new AbortController().signal,undefined,undefined,'list')
- await tick(450);assert.equal(f.calls.at(-1).frame.data.traceExpanded,true)
- await h.finish('error');assert.equal(f.calls.at(-1).frame.data.traceExpanded,false)
+test('simultaneous Bots keep their own card expansion and registry fallback collapses on completion', async t => {
+  const tick = clock(t), a = fixture({ profile: () => compact }), b = fixture({ profile: () => compact })
+  const first = a.progress.start(job, 'auto', new AbortController().signal, undefined, undefined, 'all')
+  const second = b.progress.start(job, 'auto', new AbortController().signal, undefined, undefined, 'collapsed')
+  await tick(450)
+  localCard(a.calls.at(-1).frame.card).expanded('dsh_progress', true)
+  localCard(b.calls.at(-1).frame.card).expanded('dsh_progress', false)
+  await first.finish('completed'); await second.finish('completed')
+  const f = fixture(), h = f.progress.start(job, 'auto', new AbortController().signal, undefined, undefined, 'list')
+  await tick(450); assert.equal(f.calls.at(-1).frame.data.traceExpanded, true)
+  await h.finish('error'); assert.equal(f.calls.at(-1).frame.data.traceExpanded, false)
 })

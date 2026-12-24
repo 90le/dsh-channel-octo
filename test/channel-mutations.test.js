@@ -11,8 +11,10 @@ const topic = { channel_id: G + '____' + T, channel_type: 5 }
 const dm = { channel_id: 'human', channel_type: 1 }
 const mid = '9223372036854775807'
 const secret = 'NEVER_ECHO_THIS_SECRET'
-const card = () => ({ type: 17, profile: 'octo/v1', card_version: '1.5',
-  card: { type: 'AdaptiveCard', version: '1.5', body: [{ type: 'TextBlock', text: 'Report', wrap: true }] } })
+const card = () => ({
+  type: 17, profile: 'octo/v1', card_version: '1.5',
+  card: { type: 'AdaptiveCard', version: '1.5', body: [{ type: 'TextBlock', text: 'Report', wrap: true }] }
+})
 
 function fixture({ route = group, sender = 'human' } = {}) {
   const calls = [], writes = []
@@ -21,11 +23,13 @@ function fixture({ route = group, sender = 'human' } = {}) {
   const state = {
     groupStatus: 1, threadStatus: 1,
     members: [{ uid: 'human', robot: 0, role: 1, name: 'Human' }, { uid: 'bot', robot: 1, role: 0, name: 'Bot' },
-      { uid: 'member', robot: 0, role: 0, name: 'Member' }],
-    hook: { webhook_id: H, group_no: G, ...(route.channel_type === 5 && { thread_short_id: T }),
+    { uid: 'member', robot: 0, role: 0, name: 'Member' }],
+    hook: {
+      webhook_id: H, group_no: G, ...(route.channel_type === 5 && { thread_short_id: T }),
       name: 'Build', creator_uid: 'bot', status: 1, allow_mention_all: 0, allow_mention_bots: 0,
       mention_uids: [], last_used_at: 0, call_count: 1, created_at: 100,
-      token: secret, urls: { native: secret }, adapter_examples: [{ url: secret }] },
+      token: secret, urls: { native: secret }, adapter_examples: [{ url: secret }]
+    },
     message: { ...route, message_id: mid, message_seq: 1, from_uid: 'bot', payload: card() },
     response: undefined, intercept: undefined,
   }
@@ -49,8 +53,10 @@ function fixture({ route = group, sender = 'human' } = {}) {
       else {
         writes.push(call)
         if (state.response !== undefined) result = state.response
-        else if (path === hp + '/' + H && init.method === 'PUT') result = { ...state.hook,
-          ...Object.fromEntries(Object.entries(call.body).map(([key, value]) => [key, typeof value === 'boolean' ? Number(value) : value])) }
+        else if (path === hp + '/' + H && init.method === 'PUT') result = {
+          ...state.hook,
+          ...Object.fromEntries(Object.entries(call.body).map(([key, value]) => [key, typeof value === 'boolean' ? Number(value) : value]))
+        }
         else if (path === hp + '/' + H && init.method === 'DELETE') result = { status: 200 }
         else if (path === hp + '/' + H + '/test' && init.method === 'POST') return new Response('{"status":0,"message_id":9223372036854775807}')
         else if (path === '/v1/bot/message/card/revisions/clear' && init.method === 'POST') result = { cleared: 4, token: secret }
@@ -80,12 +86,16 @@ test('new operations are scoped, frozen mutations with no credential argument', 
 test('webhook update maps status, trims UTF8 name and retains explicit false/empty fields in both routes', async () => {
   for (const route of [group, topic]) {
     const f = fixture({ route })
-    const result = await f.run('webhooks.update', { webhook_id: H, name: ' 构建通知 ', enabled: false,
-      allow_mention_all: false, allow_mention_bots: false, mention_uids: [] })
+    const result = await f.run('webhooks.update', {
+      webhook_id: H, name: ' 构建通知 ', enabled: false,
+      allow_mention_all: false, allow_mention_bots: false, mention_uids: []
+    })
     noSecret(result)
     assert.equal(result.ok, true)
-    assert.deepEqual(f.writes, [{ path: f.hp + '/' + H, method: 'PUT',
-      body: { name: '构建通知', status: 0, allow_mention_all: false, allow_mention_bots: false, mention_uids: [] } }])
+    assert.deepEqual(f.writes, [{
+      path: f.hp + '/' + H, method: 'PUT',
+      body: { name: '构建通知', status: 0, allow_mention_all: false, allow_mention_bots: false, mention_uids: [] }
+    }])
     assert.equal(f.calls.filter(c => c.path.endsWith('/members')).length, 3)
     assert.equal(result.webhook.status, 0)
   }
@@ -93,7 +103,7 @@ test('webhook update maps status, trims UTF8 name and retains explicit false/emp
 
 test('webhook name byte limit, no-op, unknown fields and active member mentions are enforced before writes', async () => {
   for (const fields of [{}, { name: '字'.repeat(22) }, { name: '' }, { name: '  ' }, { token: 'x' },
-    { status: 2 }, { mention_uids: ['member', 'member'] }, { enabled: 'false' }, { name: 'x', channel_id: 'other' }]) {
+  { status: 2 }, { mention_uids: ['member', 'member'] }, { enabled: 'false' }, { name: 'x', channel_id: 'other' }]) {
     const f = fixture()
     await denies(f.run('webhooks.update', { webhook_id: H, ...fields }), 'invalid_arguments')
     assert.equal(f.calls.length, 0)
@@ -172,7 +182,7 @@ test('webhook writes do not retry, reflect error prose, or claim success without
   for (const operation of ['webhooks.update', 'webhooks.delete', 'webhooks.test']) {
     const args = { webhook_id: H, ...(operation.endsWith('update') && { enabled: false }), ...(operation.endsWith('test') && { confirm_send: true }) }
     for (const response of [{}, { status: 200 }, { status: 0, message_id: 0 }, new Response(secret, { status: 500 }),
-      new Response(secret, { status: 403 }), new Response(secret, { status: 429 })]) {
+    new Response(secret, { status: 403 }), new Response(secret, { status: 429 })]) {
       if (operation.endsWith('delete') && response.status === 200 && !(response instanceof Response)) continue
       const f = fixture(); f.state.response = response
       await assert.rejects(f.run(operation, args), error => {
@@ -209,7 +219,7 @@ test('card cleanup refuses managed/interactive/foreign/revoked cards and effecti
     message => message.payload.type = 1,
     message => message.extra = { revoke: 1 },
     message => message.payload.card.body[0].text = 'DSH 等待你的批准',
-    message => message.payload.card.body[0].text = 'DSH 回复进度',
+    message => message.payload.card.body[0].text = '回复进度',
     message => message.payload.card.body.push({ type: 'ActionSet', actions: [{ type: 'Action.Submit', title: 'Answer' }] }),
     message => message.payload.registry = { template: 'form' },
     message => message.extra = { content_edit: { ...card(), profile: 'octo/v2' } },
@@ -260,8 +270,10 @@ test('startup verified owner reaches channel tools despite account connection co
   const f = fixture({ route: dm })
   f.api.configureChannel({ ...f.config, ownerUid: undefined })
   const workerConfig = { ...f.config, ownerUid: 'stale-owner', transport: 'websocket' }
-  const worker = new Worker({ api: f.api, store: { unfinishedQuestionCards: () => [] },
-    host: {}, config: workerConfig, log() {} })
+  const worker = new Worker({
+    api: f.api, store: { unfinishedQuestionCards: () => [] },
+    host: {}, config: workerConfig, log() { }
+  })
   f.state.intercept = call => {
     if (call.path === '/v1/auth/verify-bot') return { bot_uid: 'bot', space_id: 'space', owner_uid: 'human' }
   }

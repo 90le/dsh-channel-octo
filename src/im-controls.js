@@ -18,7 +18,7 @@ export function normalizeImControls(input) {
   }
 }
 
-export const SAFE_COMMANDS = Object.freeze(['help', 'status', 'new', 'stop', 'rules', 'tools', 'model'])
+export const SAFE_COMMANDS = Object.freeze(['help', 'status', 'new', 'stop', 'compact', 'rules', 'tools', 'model'])
 const safeCommands = new Set(SAFE_COMMANDS)
 const argCommands = new Set(['model'])
 const safeModelArg = /^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}$/u

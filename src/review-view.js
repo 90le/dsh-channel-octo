@@ -165,9 +165,91 @@ export function createReviewView(React, { Button }) {
         }))))
   }
 
-  return function ReviewView({ accountId, accountLabel, lang = 'zh', disabled = false, busy = false, load, dispose }) {
+  function InlinePanel({ accountLabel, lang, disabled, busy, load, dispose }) {
+    const tr = talk(lang)
+    const alive = useRef(true)
+    const [items, setItems] = useState(null)
+    const [working, setWorking] = useState(false)
+    const [notice, setNotice] = useState(null)
+    const [pendingAction, setPendingAction] = useState(null)
+    const refresh = async () => {
+      if (disabled || busy || working) return
+      setWorking(true)
+      setNotice(null)
+      try {
+        const result = await load()
+        const list = Array.isArray(result) ? result : (Array.isArray(result?.reviews) ? result.reviews : [])
+        if (alive.current) setItems(list)
+      } catch (err) {
+        if (alive.current) setNotice({ error: true, text: tr('failed') + (err?.message ? ` (${err.message})` : '') })
+      } finally {
+        if (alive.current) setWorking(false)
+      }
+    }
+    const execute = async () => {
+      if (!pendingAction || disabled || busy || working) return
+      const { seq, action } = pendingAction
+      setWorking(true)
+      setNotice(null)
+      try {
+        const result = await dispose(seq, action)
+        if (!alive.current) return
+        if (result?.ok === false) setNotice({ error: true, text: reasonText(result.reason, tr) })
+        else {
+          setItems(prev => (prev || []).filter(item => item.seq !== seq))
+          setNotice({ error: false, text: tr(action === 'requeue' ? 'requeuedDone' : 'archivedDone') })
+        }
+      } catch (err) {
+        if (alive.current) setNotice({ error: true, text: tr('failed') + (err?.message ? ` (${err.message})` : '') })
+      } finally {
+        if (alive.current) { setPendingAction(null); setWorking(false) }
+      }
+    }
+    useEffect(() => {
+      alive.current = true
+      void refresh()
+      return () => { alive.current = false }
+    }, [accountLabel])
+    const blocked = !!(disabled || busy || working)
+    return h('section', { className: 'dsho-card dsho-panel', 'aria-label': tr('title') },
+      h('style', null, styles),
+      h('div', { className: 'dsho-head' },
+        h('div', null, h('h3', null, tr('title')), h('p', { className: 'dsho-muted' }, tr('hint'))),
+        h(Button, { type: 'button', variant: 'outline', size: 'sm', disabled: blocked, onClick: refresh }, tr('refresh'))),
+      working && h('p', { role: 'status', className: 'dsho-muted' }, tr('loading')),
+      notice && h('p', { role: notice.error ? 'alert' : 'status', className: notice.error ? 'dsho-alert' : 'dsho-account-success' }, notice.text),
+      items && items.length === 0 && !working && h('p', { className: 'dsho-muted' }, tr('empty')),
+      items && items.length > 0 && h('ul', { className: 'dsho-review-list', 'aria-label': tr('title') },
+        ...items.map(item => {
+          const eligible = item.requeue_eligible === true
+          const confirmingThis = pendingAction?.seq === item.seq
+          return h('li', { key: item.seq, className: 'dsho-review-card' },
+            h('div', { className: 'dsho-review-meta' },
+              h('strong', null, `${tr('seq')} #${item.seq}`),
+              h('span', { className: 'dsho-badge dsho-fault' }, `${tr('issue')}: ${item.issue || 'review'}`),
+              h('span', null, `${tr('channel')}: ${item.channel_id || '—'}`),
+              h('span', null, `${tr('attempts')}: ${item.attempts ?? 0}`),
+              h('span', null, `${tr('time')}: ${formatTime(item.received_ms)}`)),
+            item.preview && h('p', { className: 'dsho-review-preview' }, item.preview),
+            h('p', { className: 'dsho-review-reason' },
+              (eligible ? '' : `${tr('requeueBlocked')} · `) + reasonText(item.disposition_reason, tr)),
+            confirmingThis
+              ? h('div', { className: 'dsho-account-buttons' },
+                h('span', { className: 'dsho-muted' }, tr(pendingAction.action === 'requeue' ? 'confirmRequeue' : 'confirmArchive')),
+                h(Button, { type: 'button', variant: 'outline', size: 'sm', disabled: blocked, onClick: execute }, tr('confirm')),
+                h(Button, { type: 'button', variant: 'outline', size: 'sm', disabled: blocked, onClick: () => setPendingAction(null) }, tr('cancel')))
+              : h('div', { className: 'dsho-account-buttons' },
+                h(Button, { type: 'button', variant: 'outline', size: 'sm', disabled: blocked,
+                  onClick: () => setPendingAction({ seq: item.seq, action: 'archive' }) }, tr('archive')),
+                h(Button, { type: 'button', variant: 'outline', size: 'sm', disabled: blocked || !eligible,
+                  onClick: () => { if (eligible) setPendingAction({ seq: item.seq, action: 'requeue' }) } }, tr('requeue'))))
+        })))
+  }
+
+  return function ReviewView({ accountId, accountLabel, lang = 'zh', disabled = false, busy = false, load, dispose, inline = false }) {
     const tr = talk(lang)
     const [open, setOpen] = useState(false)
+    if (inline) return h(InlinePanel, { key: accountId || 'default', accountLabel, lang, disabled, busy, load, dispose })
     return h('section', { className: 'dsho-account-footer', 'aria-label': tr('open') },
       h('div', { className: 'dsho-account-buttons' },
         h(Button, { type: 'button', variant: 'outline', size: 'sm', disabled: !!(disabled || busy), onClick: () => setOpen(true) }, tr('open'))),

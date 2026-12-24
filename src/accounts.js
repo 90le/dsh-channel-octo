@@ -27,8 +27,10 @@ import {
   checkUpgradeIdle,
   backupSqliteAtomic,
 } from './review-queue.js'
-import { ProactivePushBridge } from './proactive-push.js'
+import { ProactivePushBridge, validateRoute } from './proactive-push.js'
 import { detectOctoCli, generateEcoAgentsSnippet, generateEcoSkillSnippet } from './eco-cli.js'
+import { validateChannelOverride } from './channel-overrides.js'
+import { AccountTelemetry } from './telemetry.js'
 
 const legacy = 'legacy'
 const textOnly = 'text-only'
@@ -37,7 +39,7 @@ import { assistantId, assistantRuntime, assistantRuntimeKeys, assistantDocKeys, 
 const idPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/
 const refPattern = /^DSH_OCTO_ACCOUNT_[0-9A-F]{32}$/
 const inputKeys = new Set(['label', 'token', 'cwd', 'provider', 'model', 'reasoningEffort',
-  'permission', 'agentPreset', 'toolScope', 'enabled', 'senderPolicy', 'allowedUids', 'idleMinutes', 'progressExpansion', 'sendMode', 'dmCommands', 'groupCommands', 'allowFiles'])
+  'permission', 'agentPreset', 'toolScope', 'enabled', 'senderPolicy', 'allowedUids', 'idleMinutes', 'progressExpansion', 'sendMode', 'dmCommands', 'groupCommands', 'allowFiles', 'autoTranscribeVoice'])
 const idleOptions = [0, 15, 30, 60, 120]
 const fail = code => { throw new Error(code) }
 const str = (v, max = 200) => typeof v === 'string' && v.length <= max && !/[\x00-\x1f\x7f]/.test(v)
@@ -361,10 +363,11 @@ export class Accounts {
         await workspace.attachSession(sessionId)
       } catch { this.log.info('workspace_attach_failed') }
     }
+    const telemetry = runtime.telemetry ?? (runtime.telemetry = new AccountTelemetry())
     const worker = runtime.worker = new Worker({
       api: new OctoClient({ ...config, fetchImpl: this.fetchImpl }), store,
       host: this.hostFor(record, config),
-      config, attach, isArchived: sessionId => this.ctx.get('workspaceRegistry')?.archivedSessionIds?.includes(sessionId),
+      config, attach, telemetry, isArchived: sessionId => this.ctx.get('workspaceRegistry')?.archivedSessionIds?.includes(sessionId),
       proposeWebhookChat: (message, requestSignal) => this.#proposeWebhookChat(runtime, worker, message, requestSignal),
       log: (line) => {
         if (runtime.changing) return
@@ -373,7 +376,10 @@ export class Accounts {
           runtime.status = 'online'
           if (justConnected) queueMicrotask(() => this.refreshNavigation())
         }
-        else if (line.startsWith('octo_ws_retry_') || line.startsWith('octo_poll_')) runtime.status = 'reconnecting'
+        else if (line.startsWith('octo_ws_retry_') || line.startsWith('octo_poll_')) {
+          if (line.startsWith('octo_ws_retry_')) telemetry.recordWsReconnect()
+          runtime.status = 'reconnecting'
+        }
         if (line !== 'octo_poll_ok') this.log.info(line + ' account=' + record.id)
       },
     })
@@ -530,8 +536,19 @@ export class Accounts {
       botUid: record.botUid, spaceId: record.spaceId, cwd: record.cwd, transport: record.transport,
       ...(record.botKind === 'app' && { botKind: 'app' }),
       provider: record.provider ?? '', model: record.model ?? '', reasoningEffort: record.reasoningEffort ?? '',
-      permission: record.permission ?? textOnly, agentPreset: record.agentPreset ?? 'octo-text', idleMinutes: record.idleMinutes ?? 0,
+      permission: record.permission ?? textOnly, agentPreset: record.agentPreset === 'octo-text' ? '' : (record.agentPreset ?? ''), idleMinutes: record.idleMinutes ?? 0,
       toolScope: record.toolScope ?? 'private', progressExpansion: record.progressExpansion ?? 'collapsed',
+      autoTranscribeVoice: record.autoTranscribeVoice === true,
+      metrics: (() => {
+        const snap = runtime?.telemetry?.snapshot?.()
+        const reviewCount = (overview?.counts ?? []).find(row => row.state === 'review')?.total ?? 0
+        return {
+          activeTurns: snap?.activeTurns ?? 0,
+          avgTtftMs: snap?.avgTtftMs ?? null,
+          wafBlocks: snap?.wafBlockedCount ?? 0,
+          reviewCount,
+        }
+      })(),
       senderPolicy: config?.senderPolicy ?? record.senderPolicy ?? 'octo', allowedUids: config?.allowedUids ?? record.allowedUids ?? [],
       status: runtime?.status ?? (record.enabled ? this.openIssues.get(record.id) === 'credentials_not_ready'
         ? 'waiting_credentials' : 'invalid_configuration' : 'disabled'),
@@ -623,15 +640,18 @@ export class Accounts {
 
   async presets() {
     const service = this.ctx.get('agentPresets')
+    const defaultTarget = service?.defaultId || 'standard'
+    const result = new Map([['', { id: '', label: '跟随 DSH 默认预设', isDefault: true, defaultTarget }]])
     try {
       const rows = await service?.compositionInventory?.()
-      const result = new Map([['octo-text', { id: 'octo-text', label: 'Octo 文字模式' }]])
       for (const row of rows ?? []) {
         const key = row.id ?? row.presetId
-        if (str(key, 128) && key && !row.broken && !result.has(key)) result.set(key, { id: key, label: row.name ?? row.label ?? key })
+        if (str(key, 128) && key && key !== 'octo-text' && !row.broken && !result.has(key)) {
+          result.set(key, { id: key, label: row.name ?? row.label ?? key, ...(row.isDefault && { isDefaultTarget: true }) })
+        }
       }
       return [...result.values()]
-    } catch { return [{ id: 'octo-text', label: 'Octo 文字模式' }] }
+    } catch { return [...result.values()] }
   }
 
   async models() {
@@ -761,6 +781,16 @@ export class Accounts {
     })
   }
 
+  accountWorkspaceInstructions(accountId) {
+    const record = this.record(accountId)
+    return this.workspaceInstructions(assistantId(record))
+  }
+
+  saveAccountWorkspaceInstruction(accountId, name, input) {
+    const record = this.record(accountId)
+    return this.saveWorkspaceInstruction(assistantId(record), name, input)
+  }
+
   saveAssistant(key, input) {
     return this.locked(async () => {
       this.checkRevision(input)
@@ -811,13 +841,16 @@ export class Accounts {
     const prior = old && this.publicAccount(old)
     const fields = { ...prior, ...data }
     const { label, cwd, provider = '', model = '', reasoningEffort = '', permission = textOnly,
-      agentPreset: requestedPreset = 'octo-text', toolScope = 'private', enabled = true, idleMinutes = 0, progressExpansion = 'collapsed' } = fields
-    const agentPreset = requestedPreset || 'octo-text'
+      agentPreset: requestedPreset = '', toolScope = 'private', enabled = true, idleMinutes = 0, progressExpansion = 'collapsed',
+      autoTranscribeVoice = false } = fields
+    const agentPreset = requestedPreset === 'octo-text' ? '' : (requestedPreset || '')
     const im = normalizeImControls({ ...this.deployment, ...old, ...data })
     for (const key of Object.keys(im)) if (Object.hasOwn(data, key) && im[key] !== data[key]) fail('invalid_account')
+    if (Object.hasOwn(data, 'autoTranscribeVoice') && typeof data.autoTranscribeVoice !== 'boolean') fail('invalid_account')
     if (!str(label, 80) || !str(cwd, 1024) || !str(provider, 128) || !str(model) || !str(reasoningEffort, 64)
       || !str(permission, 128) || !str(agentPreset, 128) || typeof enabled !== 'boolean' || !idleOptions.includes(idleMinutes)
       || !validToolScope(toolScope) || !validProgressExpansion(progressExpansion)
+      || typeof autoTranscribeVoice !== 'boolean'
       || (!!provider !== !!model) || (reasoningEffort && !model)) fail('invalid_account')
     if (!this.workspaces().some(row => row.path === cwd)) fail('workspace_unavailable')
     if (provider && (!old || provider !== prior.provider || model !== prior.model || reasoningEffort !== prior.reasoningEffort)) {
@@ -829,7 +862,7 @@ export class Accounts {
         if (!detail?.reasoning?.efforts?.some(value => value.id === reasoningEffort)) fail('reasoning_unavailable')
       }
     }
-    if ((!old || agentPreset !== prior.agentPreset) && !(await this.presets()).some(row => row.id === agentPreset)) fail('invalid_account')
+    if (agentPreset && (!old || agentPreset !== prior.agentPreset) && !(await this.presets()).some(row => row.id === agentPreset)) fail('invalid_account')
     if ((!old || permission !== prior.permission) && !this.policies().some(row => row.id === permission && !row.disabled)) fail('permission_unavailable')
     const senderPolicy = data.senderPolicy ?? this.runtimes.get(old?.id)?.settings.config.senderPolicy ?? old?.senderPolicy ?? 'octo'
     const rawUids = data.allowedUids ?? [...(this.runtimes.get(old?.id)?.settings.config.allowed ?? old?.allowedUids ?? [])]
@@ -837,7 +870,8 @@ export class Accounts {
       || rawUids.some(uid => !validUid(uid)) || (senderPolicy === 'allowlist' && !rawUids.length)) fail('invalid_account')
     const allowedUids = senderPolicy === 'allowlist' ? [...new Set(rawUids)] : []
     return { label: label.trim() || 'Octo Bot', cwd, provider, model, reasoningEffort,
-      permission, agentPreset, toolScope, enabled, senderPolicy, allowedUids, idleMinutes, progressExpansion, ...im }
+      permission, agentPreset, toolScope, enabled, senderPolicy, allowedUids, idleMinutes, progressExpansion,
+      autoTranscribeVoice: autoTranscribeVoice === true, ...im }
   }
 
   save(accountId, input) {
@@ -1054,17 +1088,91 @@ export class Accounts {
     }))
     const idle = checks.every(item => item.idle)
     const result = { idle, accounts: checks }
-    if (options.backup === true && options.backupDir) {
+    if (options.backup === true) {
+      const safeDir = join(this.root, 'backups')
+      privateDir(safeDir)
       result.backups = targets.map(runtime => {
         const stateDir = runtime.record.id === legacy ? this.root : join(this.root, 'bots', runtime.record.id)
         const sqlitePath = join(stateDir, 'channel.sqlite')
         return {
           accountId: runtime.record.id,
-          ...backupSqliteAtomic(sqlitePath, options.backupDir, { prefix: `channel-${runtime.record.id}` }),
+          ...backupSqliteAtomic(sqlitePath, safeDir, { prefix: `channel-${runtime.record.id}` }),
         }
       })
     }
     return result
+  }
+
+  telemetry(accountId) {
+    const record = accountId ? this.record(accountId) : [...this.records.values()].find(item => !item.removed)
+    if (!record) fail('account_not_found')
+    const runtime = this.runtimes.get(record.id)
+    const snap = runtime?.telemetry?.snapshot?.() ?? new AccountTelemetry().snapshot()
+    const overview = runtime?.store?.overview?.()
+    const reviewCount = (overview?.counts ?? []).find(row => row.state === 'review')?.total ?? 0
+    return { accountId: record.id, status: runtime?.status ?? 'disabled', reviewCount, ...snap }
+  }
+
+  listOverrides(accountId) {
+    const record = this.record(accountId)
+    const runtime = this.runtimes.get(record.id)
+    const persisted = runtime?.store?.listChannelOverrides?.() ?? {}
+    const merged = { ...persisted, ...(record.channelOverrides ?? {}) }
+    const channels = (runtime?.store?.sessionRoutes?.() ?? []).map(row => {
+      let route
+      try { route = row.route.startsWith('[') ? JSON.parse(row.route) : [1, row.route] } catch { return null }
+      if (!Array.isArray(route)) return null
+      return { channelType: route[0], channelId: route[1] }
+    }).filter(Boolean)
+    return { accountId: record.id, accountRevision: this.revision, overrides: merged, channels }
+  }
+
+  saveOverride(accountId, input) {
+    return this.locked(() => {
+      const record = this.record(accountId)
+      const runtime = this.runtimes.get(record.id)
+      const channelId = input?.channelId
+      if (typeof channelId !== 'string' || !/^[A-Za-z0-9_.:@-]{1,128}$/.test(channelId)) fail('invalid_channel_id')
+      const nextOverrides = { ...(record.channelOverrides ?? {}) }
+      if (input.override === null) {
+        delete nextOverrides[channelId]
+        runtime?.store?.deleteChannelOverride?.(channelId)
+      } else {
+        const validated = validateChannelOverride(input.override)
+        nextOverrides[channelId] = validated
+        runtime?.store?.setChannelOverride?.(channelId, validated)
+      }
+      const nextRecord = { ...record, channelOverrides: nextOverrides }
+      this.persist(nextRecord)
+      if (runtime) {
+        runtime.record = nextRecord
+        if (runtime.worker?.config) runtime.worker.config.channelOverrides = nextOverrides
+      }
+      return this.listOverrides(accountId)
+    })
+  }
+
+  listProactiveRoutes(accountId) {
+    const record = this.record(accountId)
+    const runtime = this.runtimes.get(record.id)
+    const routes = runtime?.store?.listProactiveRoutes?.() ?? []
+    return { accountId: record.id, accountRevision: this.revision, routes }
+  }
+
+  saveProactiveRoute(accountId, input) {
+    return this.locked(() => {
+      const record = this.record(accountId)
+      const runtime = this.runtimes.get(record.id)
+      if (!runtime?.store) fail('channel_not_configured')
+      if (input?.remove === true && typeof input?.routeId === 'string') {
+        runtime.store.deleteProactiveRoute(input.routeId)
+      } else {
+        const route = validateRoute(input?.route)
+        runtime.store.upsertProactiveRoute(route)
+      }
+      this.revision = id()
+      return this.listProactiveRoutes(accountId)
+    })
   }
 
   async proactivePush(accountId, payload) {

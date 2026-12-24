@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { sendCard, createCard } from './octo-cards.js'
 import { cardInputValues } from './card-inputs.js'
+import { textSegments } from './outbound-text.js'
 
 const cut = (value, max) => typeof value === 'string'
   ? Array.from(value.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '').trim()).slice(0, max).join('') : ''
@@ -23,14 +24,52 @@ function answer(question, input) {
   return result
 }
 
-function presentation(question, index, total) {
+function normalizeIntent(intent) {
+  if (intent === 'approval') return { kind: 'approval', legacy: true }
+  if (!intent || typeof intent !== 'object') return undefined
+  if (intent.kind === 'plan-review') return { kind: 'plan-review', approve: intent.approve, callId: intent.callId }
+  if (intent.kind === 'approval') {
+    return {
+      kind: 'approval',
+      approve: intent.approve,
+      reject: intent.reject,
+      remember: intent.remember,
+      subject: intent.subject,
+      display: intent.display,
+    }
+  }
+  return undefined
+}
+
+function localizedText(map) {
+  if (!map || typeof map !== 'object') return undefined
+  return map['zh-CN'] ?? map.zh ?? map.en
+}
+
+function presentation(question, index, total, { detailOverride } = {}) {
   const options = question.options ?? []
+  const intent = normalizeIntent(question.intent)
   const prefix = total > 1 ? '（' + (index + 1) + '/' + total + '）' : ''
-  const title = (question.intent === 'approval' ? 'DSH 等待你的批准' : 'DSH 等待你的回答') + prefix
-  const prompt = [cut(question.header, 45), cut(question.question, 240), cut(question.detail, 900)].filter(Boolean)
+  const titleBase = intent?.kind === 'plan-review'
+    ? 'DSH 等待你审批方案'
+    : intent?.kind === 'approval'
+      ? (intent.subject?.name ? 'DSH 等待批准：' + cut(intent.subject.name, 40) : 'DSH 等待你的批准')
+      : 'DSH 等待你的回答'
+  const title = titleBase + prefix
+  const questionText = (intent?.kind === 'approval' && localizedText(intent.display?.question)) || question.question
+  const detailSource = detailOverride !== undefined
+    ? detailOverride
+    : (intent?.kind === 'approval' && localizedText(intent.display?.detail)) || question.detail
+  const prompt = [cut(question.header, 45), cut(questionText, 240), cut(detailSource, 900)].filter(Boolean)
   const labels = options.map((option, i) => (i + 1) + '. ' + cut(option.label, 75)
     + (option.description ? ' — ' + cut(option.description, 90) : ''))
-  const help = question.multiSelect ? '回复选项序号（多选用逗号分隔）、答案或「跳过」。' : '直接回复序号、答案或「跳过」。'
+  const help = intent?.kind === 'approval'
+    ? '请选择批准或拒绝（也可回复序号）。'
+    : intent?.kind === 'plan-review'
+      ? '请确认是否批准上述方案（也可回复序号）。'
+      : question.multiSelect
+        ? '回复选项序号（多选用逗号分隔）、自定义补充答案或「跳过」。'
+        : '直接回复选项序号、自定义补充答案或「跳过」。'
   return { title, text: [...prompt, ...labels, help].join('\n') }
 }
 
@@ -140,11 +179,24 @@ export class QuestionBridge {
           route: { channel_id: job.channel_id ?? job.sender, channel_type: job.channel_type }, response, ready: false, signal: wait, authorize }
         try {
           const active = this.current
-          const { title, text } = presentation(question, index, questions.length)
+          const intent = normalizeIntent(question.intent)
+          const rawDetail = (intent?.kind === 'approval' && localizedText(intent.display?.detail)) || question.detail || ''
+          const isLongDetail = Array.from(rawDetail).length > 900 || Buffer.byteLength(rawDetail) > 1500
+          let detailOverride
+          // Security approvals MUST fail closed if detail is truncated.
+          if (intent?.kind === 'approval' && isLongDetail) throw new Error('octo_question_review_too_long')
+          // Plan reviews send the complete plan markdown in segments first, then the approval card.
+          if (intent?.kind === 'plan-review' && isLongDetail) {
+            const segments = textSegments(rawDetail, 1500)
+            for (const segment of segments) {
+              checkAccess(authorize)
+              await this.api.send(active.route.channel_id, segment, wait, active.route.channel_type)
+            }
+            detailOverride = '完整方案已发送在上方消息中，请确认是否批准执行。'
+          }
+          const { title, text } = presentation(question, index, questions.length, { detailOverride })
           let sent = false
           const options = question.options ?? []
-          // Plans require their full detail. If too large, use the DSH panel rather than ask for approval of a fragment.
-          if (question.intent && Array.from(question.detail ?? '').length > 900) throw new Error('octo_question_review_too_long')
           if ((options.length >= 2 || options.length === 0) && options.length <= 12
             && Buffer.byteLength(text) <= 2048 && options.every(row => row.label && Buffer.byteLength(row.label) <= 100)) {
             try {

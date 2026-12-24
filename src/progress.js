@@ -95,6 +95,14 @@ const toolLabels = new Map([
   ['octo_form', '等待填写表单'],
   ['octo_form_publish', '发布稍后填写的表单'],
   ['octo_form_manage', '管理已发布表单'],
+  ['plan_enter', '进入规划模式'], ['enter_plan_mode', '进入规划模式'], ['exit_plan_mode', '提交规划审批'],
+  ['goal_start', '推进目标任务'], ['goal_status', '查询目标进度'],
+  ['schedule_create', '创建定时任务'], ['schedule_list', '查询定时任务'], ['schedule_edit', '更新定时任务'],
+  ['subagent_spawn', '协作子智能体'], ['subagent_fork', '派生子智能体'], ['subagent_wait', '等待子智能体'],
+  ['spawn_subagent', '协作子智能体'],
+  ['session_query', '检索会话上下文'], ['session_control', '管理会话状态'],
+  ['worktree_create', '创建代码工作树'], ['worktree_remove', '移除代码工作树'],
+  ['read_aloud', '语音播报'], ['compact', '压缩会话上下文'],
 ])
 const action = (tool, detail, status = 'active') => ({
   tool, detail, statusGlyph: status === 'done' ? '✓' : status === 'failed' ? '!' : '●',
@@ -122,53 +130,73 @@ function chevrons(id, label, targets, double = false, initiallyExpanded = false)
     // equivalent SVGs (including a custom double-chevron) reject the whole card.
     const path = expanded ? 'm18 15l-6-6l-6 6' : 'm6 9l6 6l6-6'
     const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24"><path fill="none" stroke="#a1a6ab" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="${path}"/></svg>`
-    const icon = { type: 'Image', url: 'data:image/svg+xml,' + encodeURIComponent(svg),
-      altText: title, size: 'Small', width: '14px', height: double ? '8px' : '14px', spacing: 'None' }
-    return { ...(double ? { type: 'Container', spacing: 'None', items: [{ ...icon }, { ...icon }] } : icon),
+    const icon = {
+      type: 'Image', url: 'data:image/svg+xml,' + encodeURIComponent(svg),
+      altText: title, size: 'Small', width: '14px', height: double ? '8px' : '14px', spacing: 'None'
+    }
+    return {
+      ...(double ? { type: 'Container', spacing: 'None', items: [{ ...icon }, { ...icon }] } : icon),
       id: id + (expanded ? '_close' : '_open'), isVisible: expanded === initiallyExpanded,
-      selectAction: { type: 'Action.ToggleVisibility', title, targetElements: targets(!expanded) } }
+      selectAction: { type: 'Action.ToggleVisibility', title, targetElements: targets(!expanded) }
+    }
   })
 }
 
 function compactBody(status, summary, tone, phases, stats, note, expansion) {
   const outerExpanded = expansion !== 'collapsed', childrenExpanded = expansion === 'all'
   // Semantic group IDs remain stable when the recent tools window or phase order changes.
-  const groups = phases.map(group => ({ ...group,
-    id: group.id ?? 'dsh_progress_' + (group.thought === '工具执行' ? 'tools' : group.thought === '文件交付' ? 'files' : 'session') }))
+  const groups = phases.map(group => ({
+    ...group,
+    id: group.id ?? 'dsh_progress_' + (group.thought === '工具执行' ? 'tools' : group.thought === '文件交付' ? 'files' : 'session')
+  }))
   const outer = 'dsh_progress', all = 'dsh_progress_all'
   const allTargets = expanded => [
     ...[outer, ...groups.map(group => group.id)].flatMap(id => disclosureTargets(id, expanded)),
     visibility(all + '_open', !expanded), visibility(all + '_close', expanded),
   ]
-  return [{ type: 'Container', style: 'emphasis', bleed: true, spacing: 'None', items: [
-    { type: 'ColumnSet', spacing: 'None', columns: [
-      column('auto', [text('DSH 回复进度', { weight: 'Bolder', size: 'Medium', spacing: 'None' })]),
-      // Only these three outer targets change: child visibility survives an outer close/open in this frame.
-      column('auto', chevrons(outer, '详情', expanded => disclosureTargets(outer, expanded), false, outerExpanded)),
-      column('stretch', []),
-      column('auto', chevrons(all, '全部详情', allTargets, true, childrenExpanded)),
-    ] },
-    text(status, { color: tone, spacing: 'None' }),
-    text(summary, { isSubtle: true, size: 'Small' }),
-    { type: 'Container', id: outer + '_details', isVisible: outerExpanded, separator: true, spacing: 'Small', items: [
+  return [{
+    type: 'Container', style: 'emphasis', bleed: true, spacing: 'None', items: [
+      {
+        type: 'ColumnSet', spacing: 'None', columns: [
+          column('auto', [text('回复进度', { weight: 'Bolder', size: 'Medium', spacing: 'None' })]),
+          // Only these three outer targets change: child visibility survives an outer close/open in this frame.
+          column('auto', chevrons(outer, '详情', expanded => disclosureTargets(outer, expanded), false, outerExpanded)),
+          column('stretch', []),
+          column('auto', chevrons(all, '全部详情', allTargets, true, childrenExpanded)),
+        ]
+      },
+      text(status, { color: tone, spacing: 'None' }),
+      text(summary, { isSubtle: true, size: 'Small' }),
+      {
+        type: 'Container', id: outer + '_details', isVisible: outerExpanded, separator: true, spacing: 'Small', items: [
 
-      ...groups.map(group => ({ type: 'Container', spacing: 'Medium', items: [
-        { type: 'ColumnSet', spacing: 'None', columns: [
-          column('stretch', [text(group.thought, { spacing: 'None', weight: group.kind === 'note' ? 'Default' : 'Bolder', size: group.kind === 'note' ? 'Small' : 'Default', isSubtle: group.kind === 'note' })]),
-          ...(group.status ? [column('auto', [text(group.status, { color: group.tone ?? 'Default', isSubtle: true, spacing: 'None', size: 'Small' })])] : []),
-          column('auto', chevrons(group.id, group.thought, expanded => disclosureTargets(group.id, expanded), false, childrenExpanded)),
-        ] },
-        ...(group.summary ? [text(group.summary, { isSubtle: true })] : []),
-        { type: 'Container', id: group.id + '_details', isVisible: childrenExpanded, spacing: 'Small', items: [
-          ...group.actions.map((item, index) => ({ type: 'ColumnSet', spacing: index === 0 ? 'None' : 'Small', columns: [
-            column('16px', []),
-            column('stretch', [text(item.detail, { isSubtle: true, size: 'Small', spacing: 'None' })]),
-          ] })),
-        ] },
-      ] })),
-      ...(note ? [text(note, { isSubtle: true })] : []),
-    ] },
-  ] }]
+          ...groups.map(group => ({
+            type: 'Container', spacing: 'Medium', items: [
+              {
+                type: 'ColumnSet', spacing: 'None', columns: [
+                  column('stretch', [text(group.thought, { spacing: 'None', weight: group.kind === 'note' ? 'Default' : 'Bolder', size: group.kind === 'note' ? 'Small' : 'Default', isSubtle: group.kind === 'note' })]),
+                  ...(group.status ? [column('auto', [text(group.status, { color: group.tone ?? 'Default', isSubtle: true, spacing: 'None', size: 'Small' })])] : []),
+                  column('auto', chevrons(group.id, group.thought, expanded => disclosureTargets(group.id, expanded), false, childrenExpanded)),
+                ]
+              },
+              ...(group.summary ? [text(group.summary, { isSubtle: true })] : []),
+              {
+                type: 'Container', id: group.id + '_details', isVisible: childrenExpanded, spacing: 'Small', items: [
+                  ...group.actions.map((item, index) => ({
+                    type: 'ColumnSet', spacing: index === 0 ? 'None' : 'Small', columns: [
+                      column('16px', []),
+                      column('stretch', [text(item.detail, { isSubtle: true, size: 'Small', spacing: 'None' })]),
+                    ]
+                  })),
+                ]
+              },
+            ]
+          })),
+          ...(note ? [text(note, { isSubtle: true })] : []),
+        ]
+      },
+    ]
+  }]
 }
 
 function frame(mode, reasoningId, phase, seconds, stats, detail, interrupted, expansion = 'collapsed') {
@@ -190,22 +218,26 @@ function frame(mode, reasoningId, phase, seconds, stats, detail, interrupted, ex
   const status = current ? '正在' + current.label : label
   if (mode === 'compact' || mode === 'display') {
     const body = mode === 'compact' ? compactBody(status, summary, tone, phases, stats, note, expansion) : [
-      text('DSH 回复进度', { weight: 'Bolder' }), text(status, { color: tone }), text(summary, { isSubtle: true, size: 'Small' }),
+      text('回复进度', { weight: 'Bolder' }), text(status, { color: tone }), text(summary, { isSubtle: true, size: 'Small' }),
       ...phases.flatMap(group => [text(group.thought, { weight: 'Bolder' }), ...(group.summary ? [text(group.summary)] : []),
-        ...group.actions.map(a => text(a.statusGlyph + ' ' + a.tool + '：' + a.detail))]),
+      ...group.actions.map(a => text(a.statusGlyph + ' ' + a.tool + '：' + a.detail))]),
       ...(note ? [text(note)] : []),
     ]
-    return { profile: 'octo/v1', card_version: '1.5', plain: status + ' · ' + summary + (note ? ' · ' + note : ''),
-      card: { type: 'AdaptiveCard', version: '1.5', body } }
+    return {
+      profile: 'octo/v1', card_version: '1.5', plain: status + ' · ' + summary + (note ? ' · ' + note : ''),
+      card: { type: 'AdaptiveCard', version: '1.5', body }
+    }
   }
   const expanded = expansion !== 'collapsed'
-  return { template_ref: mode, state, data: {
-    reasoningId, state, title: 'DSH 回复进度', statusLabel: status, statusTone: tone,
-    timerText: elapsed, traceExpanded: expanded, traceCollapsed: !expanded, collapsedSummary: summary,
-    progressText: note || (terminal ? summary : label + ' · ' + summary),
-    phases: phases.map(({ thought, summary, actions }) => ({ thought: thought + (summary ? ' · ' + summary : ''), actions })),
-    ...(state === 'error' && { errorTitle: '回复未完成', errorMessage: detail || label }),
-  } }
+  return {
+    template_ref: mode, state, data: {
+      reasoningId, state, title: '回复进度', statusLabel: status, statusTone: tone,
+      timerText: elapsed, traceExpanded: expanded, traceCollapsed: !expanded, collapsedSummary: summary,
+      progressText: note || (terminal ? summary : label + ' · ' + summary),
+      phases: phases.map(({ thought, summary, actions }) => ({ thought: thought + (summary ? ' · ' + summary : ''), actions })),
+      ...(state === 'error' && { errorTitle: '回复未完成', errorMessage: detail || label }),
+    }
+  }
 }
 
 function waitFor(ms, signal) {
@@ -226,7 +258,7 @@ const frameFingerprint = payload => createHash('sha256').update(JSON.stringify(p
 
 export class Progress {
   #retryAt = 0
-  constructor(api, log) { Object.assign(this, { api, log }) }
+  constructor(api, log, telemetry) { Object.assign(this, { api, log, telemetry }) }
 
   async #request(fn, signal) {
     if (signal.aborted) return { ok: false }
@@ -234,7 +266,9 @@ export class Progress {
     try { return { ok: true, value: await fn() } } catch (error) {
       const status = error instanceof OctoError && Number.isInteger(error.status) ? error.status : 0
       const waf = isWafBlocked(error)
+      if (waf) this.telemetry?.recordWafBlock?.()
       if (status === 429) {
+        this.telemetry?.recordRateLimit429?.()
         const delay = Number.isFinite(error.retryAfterMs) ? error.retryAfterMs : 0
         this.#retryAt = Math.max(this.#retryAt, Date.now() + Math.max(5000, delay))
       }
@@ -244,7 +278,7 @@ export class Progress {
   }
 
   start(job, mode, signal, authorize, terminalSignal = signal, expansion = 'collapsed') {
-    if (!mode || mode === 'off') return { stage() {}, trace() {}, async finish() { return false } }
+    if (!mode || mode === 'off') return { stage() { }, trace() { }, async finish() { return false } }
     const route = { channel_id: job.channel_id ?? job.sender, channel_type: job.channel_type }
     const reasoningId = 'dsh-octo-' + (decimalId(job.message_id) ?? randomUUID())
     const started = Date.now()

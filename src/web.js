@@ -7,6 +7,7 @@ import { redactSecrets } from './review-queue.js'
 import { webhookErrors } from './webhook-admin.js'
 
 const path = '/api/dsh-channel-octo'
+const workspaceInstructionsView = readFileSync(new URL('./workspace-instructions-view.js', import.meta.url), 'utf8')
 const assistantView = readFileSync(new URL('./assistant-view.js', import.meta.url), 'utf8')
 const editor = readFileSync(new URL('./account-editor.js', import.meta.url), 'utf8')
 const view = readFileSync(new URL('./account-view.js', import.meta.url), 'utf8')
@@ -15,22 +16,40 @@ const webhookChatView = readFileSync(new URL('./webhook-chat-view.js', import.me
 const doctorView = readFileSync(new URL('./doctor-view.js', import.meta.url), 'utf8')
 const reviewView = readFileSync(new URL('./review-view.js', import.meta.url), 'utf8')
 const ecoView = readFileSync(new URL('./eco-view.js', import.meta.url), 'utf8')
+const overridesView = readFileSync(new URL('./overrides-view.js', import.meta.url), 'utf8')
+const proactiveView = readFileSync(new URL('./proactive-view.js', import.meta.url), 'utf8')
+const opsView = readFileSync(new URL('./ops-view.js', import.meta.url), 'utf8')
 const uiVersion = createHash('sha256')
-  .update(assistantView).update(editor).update(view)
+  .update(workspaceInstructionsView).update(assistantView).update(editor).update(view)
   .update(webhookView).update(webhookChatView)
   .update(doctorView).update(reviewView).update(ecoView)
+  .update(overridesView).update(proactiveView).update(opsView)
   .digest('hex').slice(0, 16)
-const modules = new Map([[path + '/assistant-view.js', assistantView],
-  [path + '/account-editor.js', editor.replace('./assistant-view.js', './assistant-view.js?v=' + uiVersion)],
+const bust = source => source
+  .replaceAll('./workspace-instructions-view.js', './workspace-instructions-view.js?v=' + uiVersion)
+  .replaceAll('./assistant-view.js', './assistant-view.js?v=' + uiVersion)
+  .replaceAll('./account-editor.js', './account-editor.js?v=' + uiVersion)
+  .replaceAll('./webhook-chat-view.js', './webhook-chat-view.js?v=' + uiVersion)
+  .replaceAll('./webhook-view.js', './webhook-view.js?v=' + uiVersion)
+  .replaceAll('./doctor-view.js', './doctor-view.js?v=' + uiVersion)
+  .replaceAll('./review-view.js', './review-view.js?v=' + uiVersion)
+  .replaceAll('./overrides-view.js', './overrides-view.js?v=' + uiVersion)
+  .replaceAll('./proactive-view.js', './proactive-view.js?v=' + uiVersion)
+  .replaceAll('./ops-view.js', './ops-view.js?v=' + uiVersion)
+const modules = new Map([
+  [path + '/workspace-instructions-view.js', workspaceInstructionsView],
+  [path + '/assistant-view.js', bust(assistantView)],
+  [path + '/account-editor.js', bust(editor)],
   [path + '/webhook-chat-view.js', webhookChatView],
-  [path + '/webhook-view.js', webhookView.replace('./webhook-chat-view.js', './webhook-chat-view.js?v=' + uiVersion)],
+  [path + '/webhook-view.js', bust(webhookView)],
   [path + '/doctor-view.js', doctorView],
   [path + '/review-view.js', reviewView],
   [path + '/eco-view.js', ecoView],
-  [path + '/account-view.js', view.replace('./account-editor.js', './account-editor.js?v=' + uiVersion)
-    .replace('./webhook-view.js', './webhook-view.js?v=' + uiVersion)
-    .replace('./doctor-view.js', './doctor-view.js?v=' + uiVersion)
-    .replace('./review-view.js', './review-view.js?v=' + uiVersion)]])
+  [path + '/overrides-view.js', overridesView],
+  [path + '/proactive-view.js', proactiveView],
+  [path + '/ops-view.js', bust(opsView)],
+  [path + '/account-view.js', bust(view)],
+])
 const editable = ['senderPolicy', 'channelPolicy', 'mentionPolicy', 'threadRuleMode',
   'allowedUids', 'allowedGroupIds', 'allowedThreadIds', 'progress', 'timeoutMs', 'maxConcurrentTurns',
   'autoTranscribeVoice', 'channelOverrides', 'proactiveRoutes']
@@ -118,6 +137,11 @@ const accountErrors = {
   app_bot_operation_unavailable: 400,
   review_not_found: 404, invalid_review_action: 400, invalid_review_seq: 400, requeue_refused: 409,
   invalid_config_object: 400, invalid_import_payload: 400,
+  invalid_channel_override: 400, invalid_channel_id: 400, channel_override_privilege_escalation: 403,
+  invalid_route: 400, invalid_route_label: 400, invalid_channel_type: 400, invalid_quiet_hours: 400,
+  invalid_quiet_hours_offset: 400, invalid_rate_limit: 400,
+  route_not_registered: 404, route_disabled: 409, quiet_hours_active: 429, rate_limited: 429, permission_denied: 403,
+  telemetry_unavailable: 503,
   eco_unavailable: 503, doctor_unavailable: 503, reviews_unavailable: 503, upgrade_check_unavailable: 503,
 }
 
@@ -202,7 +226,46 @@ export function registerWeb(ctx, accounts) {
         if (typeof accounts.exportConfig !== 'function') return send(503, { error: 'accounts_unavailable' })
         return send(200, redactSecrets(await accounts.exportConfig()))
       }
+      const accountInstructions = /^\/api\/dsh-channel-octo\/accounts\/(legacy|[a-f0-9-]{36})\/instructions(?:\/(AGENTS\.md|SOUL\.md))?$/.exec(target)
       const reviewsGet = /^\/api\/dsh-channel-octo\/accounts\/(legacy|[a-f0-9-]{36})\/reviews$/.exec(target)
+      const telemetryGet = /^\/api\/dsh-channel-octo\/accounts\/(legacy|[a-f0-9-]{36})\/telemetry$/.exec(target)
+      const overridesRoute = /^\/api\/dsh-channel-octo\/accounts\/(legacy|[a-f0-9-]{36})\/overrides$/.exec(target)
+      const proactiveRoutesRoute = /^\/api\/dsh-channel-octo\/accounts\/(legacy|[a-f0-9-]{36})\/proactive-routes$/.exec(target)
+      if (req.method === 'GET' && telemetryGet) {
+        if (!trustedEditor) return send(403, { error: 'forbidden' })
+        if (typeof accounts.telemetry !== 'function') return send(503, { error: 'telemetry_unavailable' })
+        try { return send(200, redactSecrets(await accounts.telemetry(telemetryGet[1]))) }
+        catch (error) {
+          const code = Object.hasOwn(accountErrors, error?.message) ? error.message : 'telemetry_unavailable'
+          return send(accountErrors[code], { error: code })
+        }
+      }
+      if (req.method === 'GET' && overridesRoute) {
+        if (!trustedEditor) return send(403, { error: 'forbidden' })
+        if (typeof accounts.listOverrides !== 'function') return send(503, { error: 'accounts_unavailable' })
+        try { return send(200, redactSecrets(await accounts.listOverrides(overridesRoute[1]))) }
+        catch (error) {
+          const code = Object.hasOwn(accountErrors, error?.message) ? error.message : 'accounts_unavailable'
+          return send(accountErrors[code], { error: code })
+        }
+      }
+      if (req.method === 'GET' && proactiveRoutesRoute) {
+        if (!trustedEditor) return send(403, { error: 'forbidden' })
+        if (typeof accounts.listProactiveRoutes !== 'function') return send(503, { error: 'accounts_unavailable' })
+        try { return send(200, redactSecrets(await accounts.listProactiveRoutes(proactiveRoutesRoute[1]))) }
+        catch (error) {
+          const code = Object.hasOwn(accountErrors, error?.message) ? error.message : 'accounts_unavailable'
+          return send(accountErrors[code], { error: code })
+        }
+      }
+      if (req.method === 'GET' && accountInstructions && !accountInstructions[2]) {
+        if (!trustedEditor) return send(403, { error: 'forbidden' })
+        try { return send(200, accounts.accountWorkspaceInstructions(accountInstructions[1])) }
+        catch (error) {
+          const code = Object.hasOwn(accountErrors, error?.message) ? error.message : 'instruction_unavailable'
+          return send(accountErrors[code], { error: code })
+        }
+      }
       if (req.method === 'GET' && reviewsGet) {
         if (!trustedEditor) return send(403, { error: 'forbidden' })
         if (typeof accounts.listReviews !== 'function') return send(503, { error: 'reviews_unavailable' })
@@ -228,6 +291,14 @@ export function registerWeb(ctx, accounts) {
       if (!trustedEditor
         || !/^application\/json(?:;|$)/i.test(req.headers['content-type'] ?? '')) return send(403, { error: 'forbidden' })
       try {
+        if (req.method === 'PUT' && accountInstructions?.[2]) {
+          const input = await body(req, 210_000)
+          try { return send(200, await accounts.saveAccountWorkspaceInstruction(accountInstructions[1], accountInstructions[2], input)) }
+          catch (error) {
+            const code = Object.hasOwn(accountErrors, error?.message) ? error.message : 'instruction_unavailable'
+            return send(accountErrors[code], { error: code })
+          }
+        }
         if (req.method === 'PUT' && instructions?.[2]) {
           const input = await body(req, 210_000)
           try { return send(200, await accounts.saveWorkspaceInstruction(instructions[1], instructions[2], input)) }
@@ -265,7 +336,20 @@ export function registerWeb(ctx, accounts) {
         }
         if (req.method === 'POST' && target === path + '/upgrade-check') {
           if (typeof accounts.upgradeCheck !== 'function') return send(503, { error: 'upgrade_check_unavailable' })
-          return send(200, redactSecrets(await accounts.upgradeCheck()))
+          return send(200, redactSecrets(await accounts.upgradeCheck(input?.accountId, { backup: input?.backup === true })))
+        }
+        if (req.method === 'PUT' && overridesRoute) {
+          if (typeof accounts.saveOverride !== 'function') return send(503, { error: 'accounts_unavailable' })
+          return send(200, redactSecrets(await accounts.saveOverride(overridesRoute[1], input)))
+        }
+        if (req.method === 'PUT' && proactiveRoutesRoute) {
+          if (typeof accounts.saveProactiveRoute !== 'function') return send(503, { error: 'accounts_unavailable' })
+          return send(200, redactSecrets(await accounts.saveProactiveRoute(proactiveRoutesRoute[1], input)))
+        }
+        const proactivePushRoute = /^\/api\/dsh-channel-octo\/accounts\/(legacy|[a-f0-9-]{36})\/proactive-push$/.exec(target)
+        if (req.method === 'POST' && proactivePushRoute) {
+          if (typeof accounts.proactivePush !== 'function') return send(503, { error: 'accounts_unavailable' })
+          return send(200, redactSecrets(await accounts.proactivePush(proactivePushRoute[1], input)))
         }
         const reviewAction = /^\/api\/dsh-channel-octo\/accounts\/(legacy|[a-f0-9-]{36})\/reviews\/([1-9]\d{0,15})$/.exec(target)
         if (req.method === 'POST' && reviewAction) {
