@@ -8,7 +8,7 @@ import { OctoClient, OctoError } from './octo.js'
 import { Store } from './store.js'
 import { channelView, loadSettings } from './web.js'
 import { normalizeImControls } from './im-controls.js'
-import { Worker } from './worker.js'
+import { Worker, CLOSE_DEADLINE_MS } from './worker.js'
 import { sessionExists } from './session-state.js'
 import { ruleScope } from './rules.js'
 import { botCommandMenu, setBotCommands } from './bot-commands.js'
@@ -16,6 +16,19 @@ import { administerWebhooks, validateWebhookInput, webhookWrites } from './webho
 import { createWebhookChat, isWebhookChatAction, validateWebhookChatInput } from './webhook-chat.js'
 import { directoryRecoveryEnabled } from './directory-discovery.js'
 import { instructionFiles, readInstruction, saveInstruction } from './workspace-instructions.js'
+import { runDoctor } from './doctor.js'
+import {
+  listReviewJobs,
+  dismissReviewJob,
+  archiveReviewJob,
+  requeueReviewJob,
+  exportRedactedConfig,
+  importRedactedConfig,
+  checkUpgradeIdle,
+  backupSqliteAtomic,
+} from './review-queue.js'
+import { ProactivePushBridge } from './proactive-push.js'
+import { detectOctoCli, generateEcoAgentsSnippet, generateEcoSkillSnippet } from './eco-cli.js'
 
 const legacy = 'legacy'
 const textOnly = 'text-only'
@@ -178,14 +191,28 @@ export class Accounts {
   async dispose() {
     this.lifetime.abort()
     clearTimeout(this.restoreTimer)
-    await this.ops.catch(() => {})
-    await Promise.allSettled([...this.runtimes.values()].map(runtime => runtime.transition))
-    await Promise.allSettled([...this.runtimes.values()].map(async runtime => {
-      await this.stop(runtime)
-      runtime.store.close()
-    }))
-    this.runtimes.clear()
-    this.lease?.close()
+    let timer
+    const deadline = new Promise(resolve => {
+      timer = setTimeout(resolve, CLOSE_DEADLINE_MS)
+      timer.unref?.()
+    })
+    try {
+      await Promise.race([
+        (async () => {
+          await this.ops.catch(() => {})
+          await Promise.allSettled([...this.runtimes.values()].map(runtime => runtime.transition))
+          await Promise.allSettled([...this.runtimes.values()].map(async runtime => {
+            await this.stop(runtime)
+            runtime.store.close()
+          }))
+        })(),
+        deadline,
+      ])
+    } finally {
+      clearTimeout(timer)
+      this.runtimes.clear()
+      this.lease?.close()
+    }
   }
 
   // Credentials are optional for the legacy environment-backed account and can
@@ -302,6 +329,9 @@ export class Accounts {
     config.progressExpansion = record.progressExpansion ?? 'collapsed'
     config.toolPermission = record.permission ?? textOnly
     config.toolScope = toolScope
+    if (record.autoTranscribeVoice !== undefined) config.autoTranscribeVoice = record.autoTranscribeVoice === true
+    if (record.channelOverrides !== undefined) config.channelOverrides = record.channelOverrides
+    if (record.proactiveRoutes !== undefined) config.proactiveRoutes = record.proactiveRoutes
     Object.assign(config, normalizeImControls({ ...this.deployment, ...record }), { fetchImpl: this.fetchImpl })
     return config
   }
@@ -943,6 +973,139 @@ export class Accounts {
     const identity = await this.identify(token)
     if (!sameBot(identity, record)) fail('bot_identity_mismatch')
     return identity
+  }
+
+  doctor(accountId) {
+    const record = accountId ? this.record(accountId) : [...this.records.values()].find(item => !item.removed)
+    if (!record) fail('account_not_found')
+    const runtime = this.runtimes.get(record.id)
+    const config = runtime?.worker?.config ?? runtime?.settings?.config ?? {
+      ...record,
+      apiBase: this.endpoint,
+    }
+    const transport = runtime ? {
+      mode: config.transport ?? record.transport ?? 'events',
+      connected: runtime.status === 'online',
+    } : undefined
+    const cards = runtime?.worker?.progress ? {
+      profile: runtime.worker.progress.profile ?? 'compact',
+      wafBlockedCount: Number.isInteger(runtime.worker.progress.wafBlockedCount) ? runtime.worker.progress.wafBlockedCount : 0,
+    } : undefined
+    let dshModel
+    try {
+      const sel = this.hostFor(record, config).modelSelection?.()
+      dshModel = sel?.provider && sel?.model ? { ready: true, provider: sel.provider, model: sel.model } : { ready: false }
+    } catch {
+      dshModel = { ready: false }
+    }
+    return runDoctor({
+      config,
+      cwd: record.cwd,
+      transport,
+      cards,
+      db: runtime?.store?.db,
+      dshModel,
+    })
+  }
+
+  listReviews(accountId, options = {}) {
+    const record = accountId ? this.record(accountId) : [...this.records.values()].find(item => !item.removed)
+    const runtime = this.runtimes.get(record?.id)
+    if (!runtime?.store?.db) fail('channel_not_configured')
+    return listReviewJobs(runtime.store.db, options)
+  }
+
+  disposeReview(accountId, seq, action, options = {}) {
+    const record = accountId ? this.record(accountId) : [...this.records.values()].find(item => !item.removed)
+    const runtime = this.runtimes.get(record?.id)
+    if (!runtime?.store?.db) fail('channel_not_configured')
+    if (action === 'dismiss') return dismissReviewJob(runtime.store.db, seq, options)
+    if (action === 'archive') return archiveReviewJob(runtime.store.db, seq, options)
+    if (action === 'requeue') return requeueReviewJob(runtime.store.db, seq)
+    fail('invalid_review_action')
+  }
+
+  exportConfig() {
+    const payload = {
+      version: 1,
+      endpoint: this.endpoint,
+      accounts: [...this.records.values()].filter(item => !item.removed),
+      assistants: [...this.assistants.values()],
+    }
+    return exportRedactedConfig(payload)
+  }
+
+  importConfig(payload) {
+    return importRedactedConfig(payload, {
+      version: 1,
+      endpoint: this.endpoint,
+      accounts: [...this.records.values()].filter(item => !item.removed),
+      assistants: [...this.assistants.values()],
+    })
+  }
+
+  upgradeCheck(accountId, options = {}) {
+    const targets = accountId
+      ? [this.runtimes.get(this.record(accountId).id)].filter(Boolean)
+      : [...this.runtimes.values()]
+    const checks = targets.map(runtime => ({
+      accountId: runtime.record.id,
+      ...checkUpgradeIdle(runtime.store.db),
+    }))
+    const idle = checks.every(item => item.idle)
+    const result = { idle, accounts: checks }
+    if (options.backup === true && options.backupDir) {
+      result.backups = targets.map(runtime => {
+        const stateDir = runtime.record.id === legacy ? this.root : join(this.root, 'bots', runtime.record.id)
+        const sqlitePath = join(stateDir, 'channel.sqlite')
+        return {
+          accountId: runtime.record.id,
+          ...backupSqliteAtomic(sqlitePath, options.backupDir, { prefix: `channel-${runtime.record.id}` }),
+        }
+      })
+    }
+    return result
+  }
+
+  async proactivePush(accountId, payload) {
+    const record = this.record(accountId)
+    const runtime = this.runtimes.get(record.id)
+    if (!runtime?.worker?.api || !runtime.worker?.config) fail('channel_not_configured')
+    const config = runtime.worker.config
+    const routes = [
+      ...(Array.isArray(record.proactiveRoutes) ? record.proactiveRoutes : []),
+      ...(Array.isArray(runtime.store?.listProactiveRoutes?.()) ? runtime.store.listProactiveRoutes() : []),
+    ]
+    const bridge = new ProactivePushBridge({
+      routes,
+      checkPermission: async ({ channel_type, channel_id }) => {
+        if (runtime.changing || !record.enabled || !this.runtimes.has(record.id)) return false
+        return runtime.worker.api.allowsMessage(config, {
+          sender: config.ownerUid ?? config.botUid,
+          channel_type,
+          channel_id,
+        }, this.lifetime.signal)
+      },
+      sendText: async ({ channel_type, channel_id, text }) => {
+        return runtime.worker.api.send(channel_id, text, this.lifetime.signal, channel_type)
+      },
+      sendCard: async ({ channel_type, channel_id, card }) => {
+        if (typeof runtime.worker.api.sendPayload !== 'function') fail('card_sender_unavailable')
+        return runtime.worker.api.sendPayload({ channel_type, channel_id }, card, this.lifetime.signal)
+      },
+    })
+    return bridge.push(payload)
+  }
+
+  ecoCliStatus(options = {}) {
+    return detectOctoCli(options)
+  }
+
+  ecoSkillSnippet(accountId, kind = 'skill') {
+    if (accountId !== undefined && accountId !== null) this.record(accountId)
+    const status = detectOctoCli()
+    if (kind === 'agents') return generateEcoAgentsSnippet(status)
+    return generateEcoSkillSnippet(status)
   }
 
   #webhookChatContext(runtime, worker, signal, authorized) {

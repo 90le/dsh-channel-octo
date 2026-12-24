@@ -17,12 +17,30 @@ import { formToolSpec } from './form-tool.js'
 import { deferredFormSpecs, publishDeferredForm, manageDeferredForm, deferredMessage, flushDeferredFeedback } from './deferred-forms.js'
 import { InboxRecovery } from './inbox.js'
 import { DirectoryDiscovery } from './directory-discovery.js'
-import { OCTO_STOP } from './im-controls.js'
+import { OCTO_STOP, isValidModelArg } from './im-controls.js'
 import { octoQuoteFromHistory } from './octo-quote.js'
 import { operationAvailable } from './channel-operation-policy.js'
 import { OBO_SEND_CONTRACT, OBO_SEND_TOOL } from './obo-send.js'
 import { webhookChatReceipt } from './webhook-chat-command.js'
 import { mediaOrigins } from './config.js'
+import { resolveChannelConfig, validateChannelOverride } from './channel-overrides.js'
+
+export const CLOSE_DEADLINE_MS = 4000
+
+async function awaitWithDeadline(tasks, deadlineMs = CLOSE_DEADLINE_MS) {
+  const list = [...tasks].filter(Boolean)
+  if (!list.length) return
+  let timer
+  const timeout = new Promise(resolve => {
+    timer = setTimeout(resolve, deadlineMs)
+    timer.unref?.()
+  })
+  try {
+    await Promise.race([Promise.allSettled(list), timeout])
+  } finally {
+    clearTimeout(timer)
+  }
+}
 
 const safeCommand = (config, job) => (job.channel_type === 1
   ? config.dmCommands === 'safe' && (job.sender === config.ownerUid || config.allowed.has(job.sender))
@@ -88,7 +106,7 @@ function authoredCard(reply) {
 }
 
 const textCommands = {
-  help: '可用命令：/help 帮助、/status 当前会话状态、/new 新会话、/stop 停止你在当前频道正在处理的任务。',
+  help: '可用命令：/help 帮助、/status 当前会话状态、/new 新会话、/stop 停止当前任务、/rules 查看规则、/tools 查看可用工具、/model [模型或预设] 查看或切换当前频道模型。',
   status: 'DSH 已收到这条消息，当前会话可以正常处理消息。',
   new: '已开启新会话，旧会话记录仍可在 DSH 查看。',
 }
@@ -416,7 +434,7 @@ export class Worker {
       if (failed) throw failure
     } finally {
       shutdown.abort()
-      await Promise.allSettled([...this.activeByRoute.values()].map(active => active.work))
+      await awaitWithDeadline([...this.activeByRoute.values()].map(active => active.work), CLOSE_DEADLINE_MS)
     }
   }
 
@@ -681,6 +699,190 @@ export class Worker {
     }
   }
 
+  effectiveChannelConfig(config, channelId) {
+    const persisted = this.store?.listChannelOverrides?.() ?? {}
+    const mergedOverrides = { ...persisted, ...(config.channelOverrides ?? {}) }
+    return resolveChannelConfig({ ...config, channelOverrides: mergedOverrides }, channelId)
+  }
+
+  #countJobs() {
+    const active = this.activeByRoute.size
+    let queued = 0
+    try {
+      const rows = this.store?.overview?.()?.counts ?? []
+      for (const row of rows) {
+        if (['queued', 'ready'].includes(row.state)) queued += Number(row.total ?? 0)
+      }
+    } catch {}
+    return { active, queued }
+  }
+
+  async #autoTranscribeAudio(config, channelConfig, attachments, signal) {
+    if (config.botKind === 'app' || config.allowFiles !== true || channelConfig.autoTranscribeVoice !== true) return ''
+    if (!Array.isArray(attachments) || !attachments.length || typeof this.api?.transcribe !== 'function') return ''
+    const voice = voiceTool(this.api, attachments)
+    if (!voice) return ''
+    const maxAudioBytes = 16 * 1024 * 1024
+    const transcripts = []
+    for (const [index, file] of attachments.entries()) {
+      if (!/^audio\//i.test(file?.mime ?? '') || !(file?.bytes instanceof Uint8Array)) continue
+      if (file.bytes.byteLength === 0 || file.bytes.byteLength > maxAudioBytes) {
+        this.log('auto_transcribe_skipped_size')
+        continue
+      }
+      try {
+        const result = await voice.execute({ attachment: index, mode: 'append' }, signal)
+        if (typeof result?.text === 'string' && result.text.trim()) {
+          transcripts.push(result.text.trim())
+        }
+      } catch {
+        signal.throwIfAborted()
+        this.log('auto_transcribe_failed')
+      }
+    }
+    return transcripts.length ? `【语音自动转写】\n${transcripts.join('\n')}` : ''
+  }
+
+  async handleCommand(command, commandArg, { config, channelConfig, channelType, recipient, route, job, conversation, toolsAllowed, signal }) {
+    if (command === 'help') return textCommands.help
+    if (command === 'new') {
+      this.store.session(conversation, config.idleMinutes, Date.now(), true)
+      return textCommands.new
+    }
+    if (command === 'status') {
+      const kind = config.botKind === 'app' ? 'app' : 'user'
+      const transport = config.transport ?? 'events'
+      const model = channelConfig.provider && channelConfig.model
+        ? `${channelConfig.provider}/${channelConfig.model}`
+        : (this.host?.modelSelection?.(channelConfig)
+          ? (() => { try { const s = this.host.modelSelection(channelConfig); return `${s.provider}/${s.model}` } catch { return 'default' } })()
+          : 'default')
+      const preset = channelConfig.agentPreset ?? 'octo-text'
+      const { active, queued } = this.#countJobs()
+      const eventRec = this.store?.eventRecovery?.()
+      const dirRec = this.store?.directoryRecovery?.()
+      const recoverySummary = eventRec ? `event=${eventRec.ready ? 'ready' : eventRec.failed ? 'failed' : 'pending'}` : 'event=n/a'
+      const dirSummary = dirRec?.startedAt ? `, dir=${dirRec.ready ? 'ready' : dirRec.failed ? 'failed' : 'pending'}` : ''
+      const wafBlocks = Number.isInteger(this.progress?.wafBlockedCount) ? this.progress.wafBlockedCount : 0
+      const wafProfile = this.progress?.profile ?? 'compact'
+      return [
+        `状态：在线`,
+        `身份：${config.botUid ?? 'unknown'} (${kind})`,
+        `传输：${transport}`,
+        `模型：${model}${channelConfig.overridden ? ' (频道覆盖)' : ''} | 预设：${preset}`,
+        `工作区：${config.cwd}`,
+        `任务：处理中 ${active} / 排队 ${queued}`,
+        `恢复：${recoverySummary}${dirSummary} | 卡片/WAF：${wafProfile} (blocks=${wafBlocks})`,
+      ].join('\n')
+    }
+    if (command === 'rules') {
+      if (channelType === 1) return '私聊会话不使用频道规则（无独立或继承规则）。'
+      try {
+        const docs = await this.api.rules(channelType, recipient, channelConfig.threadRuleMode, signal)
+        const list = Array.isArray(docs) ? docs : []
+        const hasGroup = list.some(d => d?.kind === 'group')
+        const hasThread = list.some(d => d?.kind === 'thread')
+        const source = hasGroup && hasThread ? 'inherited' : (hasThread || hasGroup ? 'independent' : 'none')
+        const sourceLabel = source === 'inherited' ? 'inherited（子区继承父群规则）'
+          : source === 'independent' ? 'independent（独立规则）' : 'none（无规则）'
+        const totalChars = list.reduce((sum, d) => sum + (typeof d?.markdown === 'string' ? d.markdown.length : 0), 0)
+        const totalBytes = list.reduce((sum, d) => sum + (typeof d?.markdown === 'string' ? Buffer.byteLength(d.markdown, 'utf8') : 0), 0)
+        const versions = list.map(d => `${d.kind}:v${d.version ?? 0}(${d.status ?? 'empty'})`).join(', ') || '无'
+        return [
+          `规则来源：${sourceLabel}`,
+          `模式：${channelConfig.threadRuleMode}`,
+          `长度：${totalChars} 字符 / ${totalBytes} 字节`,
+          `文档：${versions}`,
+        ].join('\n')
+      } catch (error) {
+        if (signal.aborted) throw error
+        return '读取当前频道规则失败，请稍后重试。'
+      }
+    }
+    if (command === 'tools') {
+      const permission = toolsAllowed ? (config.toolPermission ?? 'text-only') : 'text-only'
+      const toolScope = channelConfig.toolScope ?? config.toolScope ?? 'private'
+      const sourceChannel = this.api?.channel
+      const mountedOps = permission === 'text-only' || !sourceChannel
+        ? []
+        : operationSpecs.filter(spec => operationAvailable(spec, { config, job, channel: sourceChannel, toolsAllowed }))
+      const extraCount = (permission !== 'text-only' && sourceChannel)
+        ? 1 + (toolsAllowed ? 1 + deferredFormSpecs.length : 0)
+        : 0
+      const mountedCount = mountedOps.length + extraCount
+      return [
+        `权限级别：${permission}`,
+        `工具范围 (toolScope)：${toolScope}`,
+        `已挂载工具数：${mountedCount}`,
+        `附件开关：${config.allowFiles ? '已开启' : '已关闭'}`,
+      ].join('\n')
+    }
+    if (command === 'model') {
+      const currentModel = channelConfig.provider && channelConfig.model
+        ? `${channelConfig.provider}/${channelConfig.model}`
+        : (() => {
+            try {
+              const sel = this.host?.modelSelection?.(channelConfig)
+              return sel?.provider && sel?.model ? `${sel.provider}/${sel.model}` : 'default'
+            } catch { return 'default' }
+          })()
+      const currentPreset = channelConfig.agentPreset ?? 'octo-text'
+      if (!commandArg) {
+        return `当前频道模型：${currentModel}\n当前预设：${currentPreset}\n来源：${channelConfig.overridden ? '频道覆盖' : '账号默认'}`
+      }
+      if (!isValidModelArg(commandArg)) {
+        return '无效的模型或预设参数，仅允许安全的单行 ASCII 标识符。'
+      }
+      const isOperator = job.channel_type === 1
+        ? (job.sender === config.ownerUid || config.allowed?.has?.(job.sender))
+        : (!!config.ownerUid && job.sender === config.ownerUid)
+      if (!isOperator) {
+        return '仅账号所有者或授权操作员可切换频道模型。'
+      }
+      let nextOverride
+      const slashIndex = commandArg.indexOf('/')
+      if (slashIndex > 0 && slashIndex < commandArg.length - 1) {
+        const provider = commandArg.slice(0, slashIndex)
+        const model = commandArg.slice(slashIndex + 1)
+        const llm = this.host?.ctx?.get?.('llm')
+        if (typeof llm?.listModels === 'function') {
+          try {
+            const models = await llm.listModels(provider)
+            if (Array.isArray(models) && !models.some(m => m?.id === model || m?.model === model)) {
+              return `模型不可用：${provider}/${model}`
+            }
+          } catch {
+            return `无法验证模型可用性：${provider}/${model}`
+          }
+        }
+        nextOverride = { provider, model }
+      } else {
+        const presets = this.host?.ctx?.get?.('agentPresets')
+        if (typeof presets?.compositionInventory === 'function') {
+          try {
+            const rows = await presets.compositionInventory()
+            const allowedIds = new Set(['octo-text', ...(rows ?? []).filter(r => !r?.broken).map(r => r?.id ?? r?.presetId).filter(Boolean)])
+            if (!allowedIds.has(commandArg)) {
+              return `预设不可用：${commandArg}`
+            }
+          } catch {
+            return `无法验证预设可用性：${commandArg}`
+          }
+        }
+        nextOverride = { agentPreset: commandArg }
+      }
+      const validated = validateChannelOverride(nextOverride)
+      const existing = this.config.channelOverrides?.[recipient] ?? this.store?.getChannelOverride?.(recipient)?.override ?? {}
+      const merged = validateChannelOverride({ ...existing, ...validated })
+      this.config.channelOverrides = { ...(this.config.channelOverrides ?? {}), [recipient]: merged }
+      this.store?.setChannelOverride?.(recipient, merged)
+      return nextOverride.model
+        ? `已更新当前频道模型为：${nextOverride.provider}/${nextOverride.model}`
+        : `已更新当前频道预设为：${nextOverride.agentPreset}`
+    }
+    return textCommands[command] ?? textCommands.help
+  }
+
   async process(job, signal, activeWork) {
     const state = activeWork ?? this
     const bridge = state.questions
@@ -765,10 +967,12 @@ export class Worker {
         try { await this.api.readReceipt(route, job.message_id, signal) }
         catch { if (!signal.aborted) this.log('read_receipt_unavailable') }
       }
+      const channelConfig = this.effectiveChannelConfig(config, recipient)
+      const effectiveThreadRuleMode = channelConfig.threadRuleMode ?? config.threadRuleMode
       let rules
       if (channelType !== 1 && !meta.command && !meta.cardAction) {
         try {
-          rules = await this.api.rules(channelType, recipient, config.threadRuleMode, signal)
+          rules = await this.api.rules(channelType, recipient, effectiveThreadRuleMode, signal)
         } catch (error) {
           if (signal.reason === OCTO_STOP) throw OCTO_STOP
           if (signal.aborted) return // still queued; a clean restart can fetch rules
@@ -781,24 +985,39 @@ export class Worker {
       signal.throwIfAborted()
       // Keep the old mappings in thread-only mode. An inherited thread may
       // retain parent rules in its history, so keep it in a separate session.
-      const inheritance = channelType === 5 && config.threadRuleMode === 'inherit-group' ? ['inherit-group'] : []
+      const inheritance = channelType === 5 && effectiveThreadRuleMode === 'inherit-group' ? ['inherit-group'] : []
       const toolsAllowed = authorizedTools(config, job)
       const capability = channelType !== 1 ? ['channel-v1', toolsAllowed ? 'dsh' : 'octo'] : []
+      const hasSessionOverride = channelConfig.overridden && (
+        (channelConfig.provider && channelConfig.provider !== (config.provider ?? ''))
+        || (channelConfig.model && channelConfig.model !== (config.model ?? ''))
+        || (channelConfig.agentPreset && channelConfig.agentPreset !== (config.agentPreset ?? 'octo-text'))
+        || (channelConfig.threadRuleMode !== (config.threadRuleMode ?? 'thread-only'))
+      )
+      const overrideKey = hasSessionOverride
+        ? ['ov:' + createHash('sha256').update(JSON.stringify([
+            channelConfig.provider, channelConfig.model, channelConfig.reasoningEffort,
+            channelConfig.agentPreset, channelConfig.threadRuleMode,
+          ])).digest('hex').slice(0, 12)]
+        : []
       const conversation = config.sessionProfile
-        ? JSON.stringify([channelType, recipient, inheritance[0] ?? null, config.sessionProfile, ...capability])
-        : channelType === 1 ? job.sender : JSON.stringify([channelType, recipient, ...inheritance, ...capability])
+        ? JSON.stringify([channelType, recipient, inheritance[0] ?? null, config.sessionProfile, ...capability, ...overrideKey])
+        : channelType === 1
+          ? (overrideKey.length ? JSON.stringify([1, job.sender, ...overrideKey]) : job.sender)
+          : JSON.stringify([channelType, recipient, ...inheritance, ...capability, ...overrideKey])
       this.store.running(job.seq)
       let deliverables, card, targetFileAttempted = false
       try {
         let reply
         if (meta.command) {
-          if (meta.command === 'new') this.store.session(conversation, config.idleMinutes, Date.now(), true)
-          reply = textCommands[meta.command]
+          reply = await this.handleCommand(meta.command, meta.commandArg, {
+            config, channelConfig, channelType, recipient, route, job, conversation, toolsAllowed, signal,
+          })
         } else if (meta.cardAction) {
           reply = meta.cardAction.selection === 'A' || meta.cardAction.selection === 'B'
             ? '已确认：选项 ' + meta.cardAction.selection + '。' : '已确认。'
         } else {
-          progress = this.progress.start(job, config.progress, signal, active => authorizeDelivery({}, active), activeWork?.terminalSignal, config.progressExpansion)
+          progress = this.progress.start(job, config.progress, signal, active => authorizeDelivery({}, active), activeWork?.terminalSignal, channelConfig.progressExpansion ?? config.progressExpansion)
           if (activeWork) activeWork.progress = progress
           const [material, channelContext] = await Promise.all([
             materializeInput(config, meta, signal),
@@ -806,6 +1025,7 @@ export class Worker {
           ])
           const { attachments, order } = material
           const voice = config.allowFiles && config.botKind !== 'app' ? voiceTool(this.api, attachments) : undefined
+          const autoTranscript = await this.#autoTranscribeAudio(config, channelConfig, attachments, signal)
           if (meta.deferredForm && (meta.deferredForm.profile !== profile || meta.deferredForm.conversation !== conversation
             || !toolsAllowed || !meta.deferredForm.model?.policy
             || host.modelProfile?.() !== meta.deferredForm.model.policy)) throw new Error('deferred_configuration_changed')
@@ -854,10 +1074,12 @@ export class Worker {
             }
           }
           const supplement = instructions.length ? '\n\n【同一用户补充的要求】\n' + instructions.join('\n') : ''
-          const input = job.input + supplement
-          const inputOrder = supplement ? [
+          const transcriptPrefix = autoTranscript ? autoTranscript + '\n\n' : ''
+          const input = transcriptPrefix + job.input + supplement
+          const inputOrder = (supplement || transcriptPrefix) ? [
+            ...(transcriptPrefix ? [{ text: transcriptPrefix }] : []),
             ...(order ?? [...(job.input.trim() ? [{ text: job.input }] : []), ...attachments.map((_, media) => ({ media }))]),
-            { text: supplement },
+            ...(supplement ? [{ text: supplement }] : []),
           ] : order
           const authorCard = safeCommand(config, job) && !attachments.length
             && /卡片|\bcard\b/iu.test(input)
@@ -912,8 +1134,9 @@ export class Worker {
               if (phase === 'reused') this.log('dsh_session_reused')
               else progress.stage(phase)
               if (phase === 'running') queueMicrotask(() => this.attemptSteering(activeWork))
-            }, config.timeoutMs, toolsAllowed,
+            }, channelConfig.timeoutMs ?? config.timeoutMs, toolsAllowed,
             { attachments, order: inputOrder, authorCard, channelContext, taskContext: true, onTrace: trace => progress.trace(trace),
+              channelConfig, channelId: recipient, channelType, senderId: job.sender,
               ...((channelType !== 1 || toolsAllowed) && config.toolPermission !== 'text-only' && this.api.channel && { channelTools: {
                 specs: [...operationSpecs.filter(availableOperation).map(spec => ({
                   name: 'octo_' + spec.name.replaceAll('.', '_'), description: spec.description, parameters: spec.parameters,
@@ -1240,7 +1463,7 @@ export class Worker {
     try { await Promise.all([receiving, draining, recovery]) }
     finally {
       stop.abort()
-      await Promise.allSettled([receiving, draining, recovery, ...this.stopControls, ...this.appIntakes.values(), ...this.ambientChecks])
+      await awaitWithDeadline([receiving, draining, recovery, ...this.stopControls, ...this.appIntakes.values(), ...this.ambientChecks], CLOSE_DEADLINE_MS)
     }
   }
 
@@ -1317,8 +1540,7 @@ export class Worker {
       await Promise.all([receiving, draining, cardEvents, recovery, discovery])
     } finally {
       stop.abort()
-      await Promise.allSettled([receiving, draining, cardEvents, recovery, discovery, ...this.stopControls])
-      await Promise.allSettled([...this.appIntakes.values(), ...this.ambientChecks])
+      await awaitWithDeadline([receiving, draining, cardEvents, recovery, discovery, ...this.stopControls, ...this.appIntakes.values(), ...this.ambientChecks], CLOSE_DEADLINE_MS)
     }
   }
 }
