@@ -121,42 +121,60 @@ const accountErrors = {
   eco_unavailable: 503, doctor_unavailable: 503, reviews_unavailable: 503, upgrade_check_unavailable: 503,
 }
 
-function hostRequestRejection(ctx, req, peer) {
-  const connection = ctx.get('connection')
+function hostRequestRejection(ctx, gateCtx, req, peer) {
+  const connection = (gateCtx ?? ctx).get('connection')
   // DSH 0.2.x exposes connection.requestRejection(req).
   if (typeof connection?.requestRejection === 'function') return connection.requestRejection(req)
-  // DSH 0.3.x exposes connection.admit(request) and passes the authorized peer to route handlers.
+  // DSH 0.3.x exposes connection.admit(request), which internally reads
+  // connection.authentication on the Cordis context that read `connection`.
   if (typeof connection?.admit === 'function') {
     const protocol = ctx.webServer?.protocol ?? (req.socket?.encrypted ? 'https:' : 'http:')
     const host = typeof req.headers?.host === 'string' && req.headers.host ? req.headers.host : 'localhost'
     let url
     try { url = new URL(req.url ?? '/', `${protocol}//${host}`).href } catch { return 403 }
-    const admission = connection.admit({
-      headers: req.headers ?? {},
-      method: req.method ?? 'GET',
-      url,
-      transport: 'http',
-      socket: req.socket,
-    })
-    if (!admission || typeof admission !== 'object') return 503
-    if ('rejection' in admission) return admission.rejection ?? 401
-    if (admission.peer?.principal?.kind && admission.peer.principal.kind !== 'owner') return 403
-    return undefined
+    let admission
+    try {
+      admission = connection.admit({
+        headers: req.headers ?? {},
+        method: req.method ?? 'GET',
+        url,
+        transport: 'http',
+        socket: req.socket,
+      })
+    } catch {
+      // If called on an un-injected Cordis context, fall through to the peer
+      // already authorized by dsh-host-webserver instead of returning 500.
+      admission = null
+    }
+    if (admission !== null) {
+      if (!admission || typeof admission !== 'object') return 503
+      if ('rejection' in admission) return admission.rejection ?? 401
+      if (admission.peer?.principal?.kind && admission.peer.principal.kind !== 'owner') return 403
+      return undefined
+    }
   }
   if (peer && typeof peer === 'object' && peer.principal) {
+    if (peer.signal?.aborted) return 401
     return peer.principal.kind === 'owner' ? undefined : 403
   }
   return 503
 }
 
 export function registerWeb(ctx, accounts) {
-  return ctx.webServer.register({ kind: 'prefix', path, handler: async (req, res, peer) => {
+  let gateCtx
+  const gateScope = typeof ctx.inject === 'function'
+    ? ctx.inject(['connection', 'connection.authentication'], (loginCtx) => {
+        gateCtx = loginCtx
+        return () => { if (gateCtx === loginCtx) gateCtx = undefined }
+      })
+    : undefined
+  const disposeRoute = ctx.webServer.register({ kind: 'prefix', path, handler: async (req, res, peer) => {
     const send = (status, payload) => {
       res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' })
       res.end(JSON.stringify(payload))
     }
     try {
-      const rejected = hostRequestRejection(ctx, req, peer)
+      const rejected = hostRequestRejection(ctx, gateCtx, req, peer)
       if (rejected === 503) return send(503, { error: 'auth_unavailable' })
       if (rejected !== undefined) return send(rejected, { error: rejected === 403 ? 'forbidden' : 'authentication_required' })
       const target = new URL(req.url ?? '/', 'http://localhost').pathname
@@ -262,7 +280,7 @@ export function registerWeb(ctx, accounts) {
           const disconnected = () => { if (!res.writableEnded) controller.abort() }
           res.once?.('close', disconnected)
           if (res.destroyed) disconnected()
-          const rejection = () => hostRequestRejection(ctx, req, peer)
+          const rejection = () => hostRequestRejection(ctx, gateCtx, req, peer)
           const authorized = () => !controller.signal.aborted && rejection() === undefined
           try {
             const result = await accounts.manageWebhooks(match[1], input, controller.signal, authorized)
@@ -300,4 +318,10 @@ export function registerWeb(ctx, accounts) {
       }
     } catch { return send(500, { error: 'channel_status_unavailable' }) }
   } })
+  return () => {
+    try { disposeRoute?.() } finally {
+      gateCtx = undefined
+      try { Promise.resolve(gateScope?.dispose?.()).catch(() => {}) } catch {}
+    }
+  }
 }

@@ -392,3 +392,52 @@ test('registerWeb supports DSH 0.3.x connection.admit and handler peer fallback 
   assert.equal(unavail.status, 503)
   assert.deepEqual(JSON.parse(unavail.text), { error: 'auth_unavailable' })
 })
+
+test('registerWeb injects connection.authentication scope for DSH 0.3.x admit() and handles aborted peer', async () => {
+  let handler, injectedDeps, scopeDisposed = false
+  const injectedCtx = {
+    get: name => name === 'connection'
+      ? { admit: () => ({ peer: { principal: { kind: 'owner' } } }) }
+      : undefined,
+  }
+  const baseCtx = {
+    inject(deps, cb) {
+      injectedDeps = deps
+      const cleanup = cb(injectedCtx)
+      return { dispose() { scopeDisposed = true; cleanup?.() } }
+    },
+    get: name => name === 'connection'
+      ? { admit() { throw new Error('cannot get property "connection.authentication" without inject') } }
+      : undefined,
+    webServer: {
+      protocol: 'http:',
+      register(entry) { handler = entry.handler; return () => {} },
+    },
+  }
+  const dispose = registerWeb(baseCtx, {
+    overview: () => ({ accounts: [] }),
+    reconcileSessions: async () => {},
+    refreshNavigation: () => {},
+  })
+  assert.deepEqual(injectedDeps, ['connection', 'connection.authentication'])
+
+  const call = async (url, peer) => {
+    let status, payload = ''
+    await handler(
+      { method: 'GET', url, headers: { host: '127.0.0.1:3080' }, socket: {} },
+      { writeHead(code) { status = code }, end(chunk) { if (chunk) payload += String(chunk) } },
+      peer,
+    )
+    return { status, text: payload }
+  }
+  assert.equal((await call('/api/dsh-channel-octo')).status, 200)
+  assert.equal((await call('/api/dsh-channel-octo/account-view.js')).status, 200)
+
+  // Dispose tears down the injected scope, and baseCtx throwing admit() falls back to peer
+  dispose()
+  assert.equal(scopeDisposed, true)
+  const aborted = new AbortController()
+  aborted.abort()
+  assert.equal((await call('/api/dsh-channel-octo', { principal: { kind: 'owner' }, signal: aborted.signal })).status, 401)
+  assert.equal((await call('/api/dsh-channel-octo', { principal: { kind: 'owner' }, signal: new AbortController().signal })).status, 200)
+})
