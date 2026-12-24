@@ -847,7 +847,7 @@ window.__ModuleLoader__.load({
         return View ? h(View, { account, request: api, lang: locale()?.startsWith?.('zh') ? 'zh' : 'en' }) : hint(t('loading'))
       }
 
-      function CliGuide({ version }) {
+      function CliGuide({ account, version }) {
         const [View, setView] = useState(null)
         const [failed, setFailed] = useState(false)
         const [attempt, retry] = useState(0)
@@ -863,9 +863,9 @@ window.__ModuleLoader__.load({
           return () => { stopped = true }
         }, [version, attempt])
         if (failed) return h('div', { className: 'dsho-panel' },
-          h('p', { role: 'alert', className: 'dsho-muted' }, '生态工作台加载失败，请重试。'),
+          h('p', { role: 'alert', className: 'dsho-muted' }, 'Octo CLI 页面加载失败，请重试。'),
           h(Button, { type: 'button', size: 'sm', variant: 'outline', onClick: () => retry(value => value + 1) }, '重新加载'))
-        return View ? h(View, { request: api, lang: locale()?.startsWith?.('zh') ? 'zh' : 'en' }) : hint('正在加载生态工作台…')
+        return View ? h(View, { request: api, account, lang: locale()?.startsWith?.('zh') ? 'zh' : 'en' }) : hint('正在加载…')
       }
 
       function ServerSettings({ data, t }) {
@@ -932,7 +932,7 @@ window.__ModuleLoader__.load({
             botPicker,
             h(OpsPanel, { account: current, version: data.accountUiVersion, t }))),
           panel('cli', page === 'cli' && h('div', { className: 'dsho-panel' },
-            h(CliGuide, { version: data.accountUiVersion }),
+            h(CliGuide, { account: current, version: data.accountUiVersion }),
             data.server && h(ServerSettings, { data, t }))))
       }
       function ChannelShortcut({ wide }) {
@@ -1079,6 +1079,8 @@ window.__ModuleLoader__.load({
         }
         const unsubscribe = subscribe(rebuild)
         rebuild()
+        let sse
+        let lastEtag = ''
         const poll = () => {
           if (flight || controller.signal.aborted) return flight
           clearTimeout(timer)
@@ -1086,11 +1088,19 @@ window.__ModuleLoader__.load({
           flight = (async () => {
             if (document.visibilityState === 'hidden') return
             try {
-              const next = await api('', { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(6000)]) })
+              const res = await fetch(new URL(path, document.baseURI), {
+                credentials: 'same-origin', cache: 'no-store',
+                headers: lastEtag ? { 'If-None-Match': lastEtag } : {},
+                signal: AbortSignal.any([controller.signal, AbortSignal.timeout(6000)]),
+              })
+              if (res.status === 304) return
+              const next = await res.json().catch(() => ({}))
+              if (!res.ok || !next || typeof next !== 'object') {
+                throw new Error(next?.error ?? (res.status === 401 ? 'authentication_required' : 'unavailable'))
+              }
+              lastEtag = res.headers.get('etag') || ''
               if (!controller.signal.aborted && epoch === revisionEpoch) {
                 publish(next)
-                // A short-lived Octo Agent can be disposed after the host's previous list pull.
-                // Re-query its durable summary rather than displaying a second synthetic row.
                 const native = sessionSnapshot().byId
                 if ((next.sessionRoutes ?? []).some(row => !native[row.id])) refreshNativeIndex()
               }
@@ -1102,10 +1112,16 @@ window.__ModuleLoader__.load({
             }
           })().finally(() => {
             flight = null
-            if (!controller.signal.aborted) timer = setTimeout(poll, 4000)
+            if (!controller.signal.aborted) timer = setTimeout(poll, sse?.readyState === 1 ? 30_000 : 8000)
           })
           return flight
         }
+        try {
+          if (typeof EventSource === 'function') {
+            sse = new EventSource(new URL(path + '/events', document.baseURI), { withCredentials: true })
+            sse.addEventListener('update', () => { lastEtag = ''; void poll() })
+          }
+        } catch { sse = undefined }
         refresh = poll
         sync()
         let probes = 0
@@ -1115,6 +1131,7 @@ window.__ModuleLoader__.load({
         document.addEventListener('visibilitychange', poll)
         void poll()
         return () => {
+          sse?.close()
           controller.abort(); clearTimeout(timer); clearInterval(interval); unsubscribe(); unsubscribeSlots?.()
           removeFilter?.(); remove?.(); restoreEntry(); stylesheet.remove()
           taskObserver.disconnect(); stopWorkspace?.(); stopSession?.(); stopSnapshot()

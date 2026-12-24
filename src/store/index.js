@@ -21,17 +21,35 @@ export class Store {
       this.lease.exec('BEGIN IMMEDIATE')
       this.db = new DatabaseSync(join(dir, 'channel.sqlite'))
       initializeSchema(this.db, identity)
+      this.#stmtCache = new Map()
+      const rawPrepare = this.db.prepare.bind(this.db)
+      const cache = this.#stmtCache
+      this.db.prepare = sql => {
+        const cached = cache.get(sql)
+        if (cached) {
+          cache.delete(sql)
+          cache.set(sql, cached)
+          return cached
+        }
+        const stmt = rawPrepare(sql)
+        if (cache.size >= 256) cache.delete(cache.keys().next().value)
+        cache.set(sql, stmt)
+        return stmt
+      }
     } catch (error) {
       this.close()
       throw error
     }
   }
 
+  #stmtCache
+
   schemaVersion() {
     return readSqliteSchemaVersion(this.db)
   }
 
   close() {
+    this.#stmtCache?.clear()
     try { this.db?.close() } finally { this.lease.close() }
   }
 }

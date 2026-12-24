@@ -10,8 +10,11 @@ export function isDirectoryGroup(id) {
 
 export function initializeSchema(db, identity) {
   db.exec(`
+    PRAGMA journal_mode = WAL;
+    PRAGMA synchronous = NORMAL;
+    PRAGMA temp_store = MEMORY;
+    PRAGMA cache_size = -16000;
     PRAGMA busy_timeout = 2000;
-    PRAGMA synchronous = FULL;
     CREATE TABLE IF NOT EXISTS binding (id INTEGER PRIMARY KEY CHECK(id=1), identity TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS conversations (
       sender TEXT PRIMARY KEY, session_id TEXT NOT NULL, created INTEGER NOT NULL DEFAULT 0, last_ms INTEGER NOT NULL DEFAULT 0

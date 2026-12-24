@@ -5,51 +5,19 @@ import { resolveConfig } from './config.js'
 import { detectOctoCli, generateEcoAgentsSnippet, generateEcoSkillSnippet } from './eco-cli.js'
 import { redactSecrets } from './review-queue.js'
 import { webhookErrors } from './webhook-admin.js'
+import { atomicWriteJson, readPrivateJson } from './io-utils.js'
 
 const path = '/api/dsh-channel-octo'
-const workspaceInstructionsView = readFileSync(new URL('./workspace-instructions-view.js', import.meta.url), 'utf8')
-const assistantView = readFileSync(new URL('./assistant-view.js', import.meta.url), 'utf8')
-const editor = readFileSync(new URL('./account-editor.js', import.meta.url), 'utf8')
-const view = readFileSync(new URL('./account-view.js', import.meta.url), 'utf8')
-const webhookView = readFileSync(new URL('./webhook-view.js', import.meta.url), 'utf8')
-const webhookChatView = readFileSync(new URL('./webhook-chat-view.js', import.meta.url), 'utf8')
-const doctorView = readFileSync(new URL('./doctor-view.js', import.meta.url), 'utf8')
-const reviewView = readFileSync(new URL('./review-view.js', import.meta.url), 'utf8')
-const ecoView = readFileSync(new URL('./eco-view.js', import.meta.url), 'utf8')
-const overridesView = readFileSync(new URL('./overrides-view.js', import.meta.url), 'utf8')
-const proactiveView = readFileSync(new URL('./proactive-view.js', import.meta.url), 'utf8')
-const opsView = readFileSync(new URL('./ops-view.js', import.meta.url), 'utf8')
-const uiVersion = createHash('sha256')
-  .update(workspaceInstructionsView).update(assistantView).update(editor).update(view)
-  .update(webhookView).update(webhookChatView)
-  .update(doctorView).update(reviewView).update(ecoView)
-  .update(overridesView).update(proactiveView).update(opsView)
-  .digest('hex').slice(0, 16)
-const bust = source => source
-  .replaceAll('./workspace-instructions-view.js', './workspace-instructions-view.js?v=' + uiVersion)
-  .replaceAll('./assistant-view.js', './assistant-view.js?v=' + uiVersion)
-  .replaceAll('./account-editor.js', './account-editor.js?v=' + uiVersion)
-  .replaceAll('./webhook-chat-view.js', './webhook-chat-view.js?v=' + uiVersion)
-  .replaceAll('./webhook-view.js', './webhook-view.js?v=' + uiVersion)
-  .replaceAll('./doctor-view.js', './doctor-view.js?v=' + uiVersion)
-  .replaceAll('./review-view.js', './review-view.js?v=' + uiVersion)
-  .replaceAll('./overrides-view.js', './overrides-view.js?v=' + uiVersion)
-  .replaceAll('./proactive-view.js', './proactive-view.js?v=' + uiVersion)
-  .replaceAll('./ops-view.js', './ops-view.js?v=' + uiVersion)
-const modules = new Map([
-  [path + '/workspace-instructions-view.js', workspaceInstructionsView],
-  [path + '/assistant-view.js', bust(assistantView)],
-  [path + '/account-editor.js', bust(editor)],
-  [path + '/webhook-chat-view.js', webhookChatView],
-  [path + '/webhook-view.js', bust(webhookView)],
-  [path + '/doctor-view.js', doctorView],
-  [path + '/review-view.js', reviewView],
-  [path + '/eco-view.js', ecoView],
-  [path + '/overrides-view.js', overridesView],
-  [path + '/proactive-view.js', proactiveView],
-  [path + '/ops-view.js', bust(opsView)],
-  [path + '/account-view.js', bust(view)],
-])
+const uiFiles = [
+  'ui-kit.js', 'workspace-instructions-view.js', 'assistant-view.js', 'account-editor.js',
+  'account-view.js', 'webhook-view.js', 'webhook-chat-view.js', 'doctor-view.js',
+  'review-view.js', 'eco-view.js', 'overrides-view.js', 'proactive-view.js', 'ops-view.js',
+]
+const rawModules = Object.fromEntries(uiFiles.map(file => [file, readFileSync(new URL('./' + file, import.meta.url), 'utf8')]))
+const uiVersion = uiFiles.reduce((hash, file) => hash.update(rawModules[file]), createHash('sha256')).digest('hex').slice(0, 16)
+const bust = source => uiFiles.reduce((out, file) => out.replaceAll('./' + file, `./${file}?v=${uiVersion}`), source)
+const modules = new Map(uiFiles.map(file => [path + '/' + file, bust(rawModules[file])]))
+const moduleEtags = new Map(uiFiles.map(file => [path + '/' + file, `"${uiVersion}-${file}"`]))
 const editable = ['senderPolicy', 'channelPolicy', 'mentionPolicy', 'threadRuleMode',
   'allowedUids', 'allowedGroupIds', 'allowedThreadIds', 'progress', 'timeoutMs', 'maxConcurrentTurns',
   'autoTranscribeVoice', 'channelOverrides', 'proactiveRoutes']
@@ -62,16 +30,9 @@ function overrides(value) {
 
 export function loadSettings(base, stateDir, token, validate = () => {}, admission = {}) {
   const file = join(stateDir, 'web-settings.json')
-  let saved = {}
-  try {
-    const stat = lstatSync(file)
-    if (!stat.isFile() || stat.size > 16_384 || (process.getuid && (stat.uid !== process.getuid() || (stat.mode & 0o077)))) {
-      throw new Error('invalid_settings_file')
-    }
-    saved = overrides(JSON.parse(readFileSync(file, 'utf8')))
-  } catch (error) {
-    if (error?.code !== 'ENOENT') throw error
-  }
+  const loaded = readPrivateJson(file, 16_384, {})
+  if (!loaded.ok) throw new Error('invalid_settings_file')
+  let saved = loaded.missing ? {} : overrides(loaded.value)
   // Keep connection and credential destination controlled by the deployment.
   const resolve = changes => {
     const config = resolveConfig({ ...base, ...changes, ...admission }, token === undefined ? process.env
@@ -89,11 +50,7 @@ export function loadSettings(base, stateDir, token, validate = () => {}, admissi
       const changes = { ...saved, ...overrides(input) }
       const candidate = resolve(changes)
       if (candidate.transport !== config.transport) throw new Error('transport_managed_by_host')
-      const pending = file + '.' + randomUUID()
-      try {
-        writeFileSync(pending, JSON.stringify(changes, null, 2) + '\n', { mode: 0o600, flag: 'wx', flush: true })
-        renameSync(pending, file)
-      } finally { try { unlinkSync(pending) } catch {} }
+      atomicWriteJson(file, changes, 0o600)
       config = candidate
       saved = changes
       revision = randomUUID()
@@ -143,6 +100,10 @@ const accountErrors = {
   route_not_registered: 404, route_disabled: 409, quiet_hours_active: 429, rate_limited: 429, permission_denied: 403,
   telemetry_unavailable: 503,
   eco_unavailable: 503, doctor_unavailable: 503, reviews_unavailable: 503, upgrade_check_unavailable: 503,
+  unsupported_platform: 400, release_not_found: 502, release_asset_not_found: 502,
+  checksum_missing: 502, checksum_mismatch: 502, untrusted_download_origin: 502,
+  download_failed: 502, download_too_large: 502, invalid_archive: 502, corrupt_archive: 502,
+  unsafe_archive_entry: 502, archive_binary_not_found: 502, invalid_bin_dir: 500,
 }
 
 function hostRequestRejection(ctx, gateCtx, req, peer) {
@@ -202,14 +163,46 @@ export function registerWeb(ctx, accounts) {
       if (rejected === 503) return send(503, { error: 'auth_unavailable' })
       if (rejected !== undefined) return send(rejected, { error: rejected === 403 ? 'forbidden' : 'authentication_required' })
       const target = new URL(req.url ?? '/', 'http://localhost').pathname
+      if (req.method === 'GET' && target === path + '/events') {
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-store',
+          Connection: 'keep-alive',
+          'X-Accel-Buffering': 'no',
+        })
+        res.write(`event: ready\ndata: ${JSON.stringify({ version: accounts.overviewVersion ?? 1 })}\n\n`)
+        const off = accounts.subscribeChanges?.(event => {
+          if (!res.writableEnded) res.write(`event: update\ndata: ${JSON.stringify(event)}\n\n`)
+        })
+        const heartbeat = setInterval(() => {
+          if (!res.writableEnded) res.write(': ping\n\n')
+        }, 25_000)
+        heartbeat.unref?.()
+        const cleanup = () => { clearInterval(heartbeat); off?.() }
+        req.once?.('close', cleanup)
+        res.once?.('close', cleanup)
+        return
+      }
       if (req.method === 'GET' && target === path) {
         await accounts.reconcileSessions?.()
         accounts.refreshNavigation?.()
-        return send(200, { ...accounts.overview(), accountUiVersion: uiVersion })
+        const payload = { ...accounts.overview(), accountUiVersion: uiVersion }
+        const etag = `"${uiVersion}-${accounts.overviewVersion ?? 1}"`
+        if (req.headers['if-none-match'] === etag) {
+          res.writeHead(304, { ETag: etag, 'Cache-Control': 'no-store' })
+          return res.end()
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ETag: etag })
+        return res.end(JSON.stringify(payload))
       }
       if (req.method === 'GET' && modules.has(target)) {
+        const etag = moduleEtags.get(target)
+        if (etag && req.headers['if-none-match'] === etag) {
+          res.writeHead(304, { ETag: etag, 'Cache-Control': 'no-store' })
+          return res.end()
+        }
         res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8',
-          'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' })
+          'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', ...(etag ? { ETag: etag } : {}) })
         return res.end(modules.get(target))
       }
       if (req.method === 'GET' && target === path + '/account-options') return send(200, await accounts.options())
@@ -316,6 +309,14 @@ export function registerWeb(ctx, accounts) {
         if (creatingAssistant || editingAssistant) return send(200, await accounts.saveAssistant(assistant?.[1], input))
         if (req.method === 'POST' && target === path + '/accounts/verify') {
           return send(200, await accounts.verify(input?.token, input?.accountId))
+        }
+        if (req.method === 'POST' && target === path + '/eco/install') {
+          if (typeof accounts.installEcoCli !== 'function') return send(503, { error: 'eco_unavailable' })
+          return send(200, redactSecrets(await accounts.installEcoCli()))
+        }
+        if (req.method === 'POST' && target === path + '/eco/apply-workspace') {
+          if (typeof accounts.applyEcoToAccountWorkspace !== 'function') return send(503, { error: 'eco_unavailable' })
+          return send(200, redactSecrets(await accounts.applyEcoToAccountWorkspace(input?.accountId)))
         }
         if (req.method === 'POST' && target === path + '/eco/skill-snippet') {
           const kind = input?.kind === 'agents' ? 'agents' : 'skill'

@@ -325,8 +325,8 @@ test('doctor-view, review-view, and eco-view render cleanly and enforce safe act
   await m.flushEffects()
   m.reset()
   const ecoRendered = EcoView(ecoProps)
-  assert.ok(m.collect(ecoRendered).some(n => n.children.includes('Octo CLI ecosystem workbench')))
-  assert.ok(m.collect(ecoRendered).some(n => n.children.includes('Docs (octo-docs)')))
+  assert.ok(m.collect(ecoRendered).some(n => n.children.includes('Octo CLI')))
+  assert.ok(m.collect(ecoRendered).some(n => n.children.includes('Docs')))
 
   // accountFields includes autoTranscribeVoice defaulting to false
   assert.equal(accountFields({}).autoTranscribeVoice, false)

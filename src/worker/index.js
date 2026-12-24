@@ -24,6 +24,7 @@ export class Worker {
     this.appIntakes = new Map()
     this.ambientChecks = new Set()
     this.stopControls = new Set()
+    this.memberCache = new Map()
     this.inbox = new InboxRecovery({ api, store, log, config: () => this.config,
       questionKey: message => this.questionsFor(message).match(message, { textOnly: true })?.key,
       accept: (id, message, options) => this.acceptInbound(id, message, options) })
@@ -37,6 +38,7 @@ export class Worker {
       active.oboReview?.abort()
     }
     this.followups.clear()
+    this.memberCache?.clear()
     config.ownerUid = this.config.ownerUid
     this.api.configureChannel?.(config)
     this.config = config

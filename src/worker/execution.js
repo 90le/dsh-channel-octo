@@ -136,8 +136,19 @@ export const executionMethods = {
     if (!group && !meta.quoteId) return
     let members = []
     if (group && this.api.channel?.members) {
-      try { members = await this.api.channel.members(route, signal) }
-      catch { signal.throwIfAborted(); this.log('channel_members_unavailable') }
+      const cacheKey = `${route.channel_type}:${route.channel_id}`
+      const cached = this.memberCache?.get(cacheKey)
+      if (cached && cached.expiresAt > Date.now()) {
+        members = cached.members
+      } else {
+        try {
+          members = await this.api.channel.members(route, signal)
+          if (this.memberCache) {
+            if (this.memberCache.size >= 128) this.memberCache.delete(this.memberCache.keys().next().value)
+            this.memberCache.set(cacheKey, { members, expiresAt: Date.now() + 30_000 })
+          }
+        } catch { signal.throwIfAborted(); this.log('channel_members_unavailable') }
+      }
     }
     let result
     if ((before || meta.quoteId) && typeof this.api.recentMessages === 'function') {
@@ -246,9 +257,11 @@ export const executionMethods = {
       activeWork.authorizeTerminal = () => authorizeDelivery({}, activeWork.terminalSignal)
     }
     if (job.state === 'queued') {
+      let readReceiptPromise
       if (this.api.readReceipt && decimalId(job.message_id)) {
-        try { await this.api.readReceipt(route, job.message_id, signal) }
-        catch { if (!signal.aborted) this.log('read_receipt_unavailable') }
+        // Launch read receipt in parallel with rules/context lookup, then settle before host.run.
+        readReceiptPromise = Promise.resolve(this.api.readReceipt(route, job.message_id, signal))
+          .catch(() => { if (!signal.aborted) this.log('read_receipt_unavailable') })
       }
       const channelConfig = this.effectiveChannelConfig(config, recipient)
       const effectiveThreadRuleMode = channelConfig.threadRuleMode ?? config.threadRuleMode
@@ -303,6 +316,7 @@ export const executionMethods = {
           const [material, channelContext] = await Promise.all([
             materializeInput(config, meta, signal),
             this.channelContext(config, route, job, meta, signal),
+            ...(readReceiptPromise ? [readReceiptPromise] : []),
           ])
           const { attachments, order } = material
           const voice = config.allowFiles && config.botKind !== 'app' ? voiceTool(this.api, attachments) : undefined
@@ -511,6 +525,9 @@ export const executionMethods = {
                       } }) }
                     if (operation.requiresFiles) targetFileAttempted = true
                     const result = await sourceChannel.dispatch(route, job.sender, operation.name, args, toolSignal, runtime)
+                    if (operation.mutating && operation.name.startsWith('members.')) {
+                      this.memberCache?.delete(`${route.channel_type}:${route.channel_id}`)
+                    }
                     const acknowledgedTarget = (operation.name.startsWith('messages.send_target')
                       || operation.name === 'cards.registry.send' || operation.name === 'messages.send_richtext')
                       && decimalId(result?.message_id)

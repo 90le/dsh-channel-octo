@@ -1,155 +1,162 @@
-const captions = {
-  title: ['Octo CLI 生态工作台', 'Octo CLI ecosystem workbench'],
-  subtitle: ['只读检测本机 octo-cli 可用性、版本与 7 大能力域（绝不读取或显示任何令牌或凭据），并生成工作区编排片段。', 'Read-only check for local octo-cli availability, version and 7 domains (never reads or displays tokens or credentials), plus workspace snippet generator.'],
-  recheck: ['重新检测 CLI', 'Re-check CLI'],
-  checking: ['正在检测 octo-cli…', 'Checking octo-cli…'],
-  available: ['已就绪', 'Available'],
-  unavailable: ['未检测到', 'Not detected'],
-  command: ['命令', 'Command'],
-  version: ['版本', 'Version'],
-  unknownVersion: ['未知版本', 'Unknown'],
-  readOnly: ['只读检测 · 零密钥', 'Read-only · Zero secrets'],
-  domainsTitle: ['7 大生态能力域', '7 ecosystem domains'],
-  snippetTitle: ['工作区编排片段生成器', 'Workspace snippet generator'],
-  kindSkill: ['SKILL.md 片段', 'SKILL.md snippet'],
-  kindAgents: ['AGENTS.md 片段', 'AGENTS.md snippet'],
-  generate: ['生成片段', 'Generate snippet'],
-  generating: ['正在生成…', 'Generating…'],
-  copy: ['复制片段', 'Copy snippet'],
-  copied: ['已复制', 'Copied'],
-  copyFailed: ['无法自动复制，请在文本框中手动复制。', 'Could not copy automatically. Copy manually from the box below.'],
-  failed: ['请求失败，请稍后重试。', 'Request failed. Please try again.'],
-  noDomains: ['暂无能力域目录。', 'Domain catalog unavailable.'],
+import { HEADERS, JSON_HEADERS, Notice, makeTr } from './ui-kit.js'
+
+const REPO = 'https://github.com/Mininglamp-OSS/octo-cli'
+const MANUAL = {
+  npm: 'npm install -g @mininglamp-oss/octo-cli',
+  pnpm: 'pnpm add -g @mininglamp-oss/octo-cli',
+  bun: 'bun install -g @mininglamp-oss/octo-cli',
+  go: 'go install github.com/Mininglamp-OSS/octo-cli/cmd/octo-cli@latest',
 }
 
-const styles = `
-.dsho-eco { display:grid; gap:14px; min-width:0; }
-.dsho-eco-card { display:grid; gap:10px; padding:14px; border:1px solid var(--dsho-edge,#d9dce3); border-radius:12px; min-width:0; }
-.dsho-eco-row { display:flex; align-items:center; flex-wrap:wrap; gap:8px 12px; }
-.dsho-eco-domains { list-style:none; padding:0; margin:0; display:grid; grid-template-columns:repeat(auto-fit,minmax(min(220px,100%),1fr)); gap:8px; }
-.dsho-eco-domain { display:grid; gap:4px; padding:10px 12px; border:1px solid var(--dsho-edge,#d9dce3); border-radius:8px; font-size:12px; min-width:0; }
-.dsho-eco-domain strong { font-size:13px; }
-.dsho-eco-checks { display:flex; flex-wrap:wrap; gap:6px 12px; font-size:12px; }
-.dsho-eco-checks label { display:flex; align-items:center; gap:5px; cursor:pointer; }
-.dsho-eco-snippet { box-sizing:border-box; width:100%; min-height:200px; padding:10px 12px; border:1px solid var(--dsho-edge,#d9dce3); border-radius:8px; background:var(--dsho-row,#f3f5f8); color:inherit; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12px; line-height:1.5; resize:vertical; }
+const dict = {
+  title: ['Octo CLI 工具', 'Octo CLI'],
+  subtitle: ['安装后，你的 DSH 机器人就能读写 Octo 文档、网盘、Loop 任务和邮件。', 'Once installed, your DSH bot can use Octo Docs, Drive, Loop tasks and Mail.'],
+  installed: ['已安装', 'Installed'],
+  missing: ['尚未安装', 'Not installed'],
+  installBtn: ['一键从 GitHub 安装', 'Install from GitHub'],
+  updateBtn: ['检查并更新', 'Check for updates'],
+  installing: ['正在从 GitHub 下载并校验官方程序，约需几秒…', 'Downloading and verifying official release from GitHub…'],
+  recheck: ['重新检测', 'Re-check'],
+  checking: ['检测中…', 'Checking…'],
+  installOk: ['Octo CLI 已安装并验证通过，可以直接使用。', 'Octo CLI installed and verified.'],
+  applyTitle: ['给机器人启用', 'Enable for your bot'],
+  applyHint: ['自动把使用说明写入当前选中 Bot 的工作区 AGENTS.md（不会覆盖你原有内容）。', 'Adds usage guidance to the selected bot’s workspace AGENTS.md without overwriting your text.'],
+  applyBtn: ['一键写入当前 Bot 工作区', 'Enable in selected bot workspace'],
+  applying: ['写入中…', 'Applying…'],
+  applyOk: ['已写入工作区 AGENTS.md，机器人下次对话即可生效。', 'Saved to workspace AGENTS.md.'],
+  capsTitle: ['安装后能做什么', 'What it unlocks'],
+  manualTitle: ['手动安装命令（npm / pnpm / Go / GitHub 下载）', 'Manual install commands'],
+  advancedTitle: ['高级：自定义并复制说明文件（SKILL.md / AGENTS.md）', 'Advanced: Custom workspace snippets'],
+  copy: ['复制', 'Copy'],
+  copied: ['已复制', 'Copied'],
+  copyFail: ['请手动选中复制。', 'Please copy manually.'],
+  generate: ['生成说明', 'Generate'],
+  err_install: ['自动安装失败，请展开下方「手动安装命令」或检查网络后重试。', 'Auto-install failed. Expand manual commands below or retry.'],
+  err_status: ['检测失败，请重试。', 'Check failed. Please retry.'],
+  err_apply: ['写入工作区失败，请先在「机器人与规则」中添加并选择 Bot。', 'Failed to apply. Add and select a bot first.'],
+  err_checksum: ['校验官方文件哈希失败，已中止安装以确保安全。', 'Checksum verification failed; installation aborted.'],
+  err_platform: ['当前系统暂不支持一键安装，请使用下方手动命令。', 'One-click install is unavailable for this platform.'],
+  managedTag: ['由插件托管', 'Managed by plugin'],
+  systemTag: ['系统已安装', 'System PATH'],
+}
+
+const css = `
+.dsho-eco { display:grid; gap:12px; min-width:0; }
+.dsho-eco details > summary { cursor:pointer; font-size:13px; font-weight:560; }
+.dsho-eco pre { margin:6px 0 0; padding:10px; border:1px solid var(--dsho-edge,#d9dce3); border-radius:8px; background:var(--dsho-row,#f3f5f8); font-size:12px; overflow-x:auto; }
+.dsho-eco-caps { display:flex; flex-wrap:wrap; gap:6px; margin:0; padding:0; list-style:none; }
+.dsho-eco-caps li { padding:4px 9px; border-radius:7px; background:var(--dsho-row,#f3f5f8); font-size:12px; }
+.dsho-eco textarea { box-sizing:border-box; width:100%; min-height:160px; padding:10px; border:1px solid var(--dsho-edge,#d9dce3); border-radius:8px; background:var(--dsho-row,#f3f5f8); color:inherit; font-family:ui-monospace,Consolas,monospace; font-size:12px; }
 `
 
 export function createEcoView(React, { Button }) {
   const { createElement: h, useEffect, useRef, useState } = React
-  const talk = lang => key => (captions[key] || [key, key])[lang === 'zh' ? 0 : 1]
-
-  return function EcoView({ request, lang = 'zh' }) {
-    const tr = talk(lang)
+  return function EcoView({ request, account, lang = 'zh' }) {
+    const tr = makeTr(dict, lang)
     const alive = useRef(true)
     const [status, setStatus] = useState(null)
-    const [checking, setChecking] = useState(false)
-    const [statusError, setStatusError] = useState('')
+    const [busy, setBusy] = useState('')
+    const [notice, setNotice] = useState(null)
+    const [method, setMethod] = useState('npm')
     const [kind, setKind] = useState('skill')
-    const [selected, setSelected] = useState([])
     const [snippet, setSnippet] = useState('')
-    const [generating, setGenerating] = useState(false)
-    const [snippetNotice, setSnippetNotice] = useState(null)
 
     const loadStatus = async () => {
-      if (checking) return
-      setChecking(true)
-      setStatusError('')
+      setBusy('check'); setNotice(null)
       try {
-        const result = await request('/eco/cli-status', {
-          method: 'GET',
-          headers: { 'x-dsh-octo-client': '1' },
-        })
+        const res = await request('/eco/cli-status', { method: 'GET', headers: HEADERS })
+        if (alive.current) setStatus(res)
+      } catch {
+        if (alive.current) setNotice({ error: true, text: tr('err_status') })
+      } finally { if (alive.current) setBusy('') }
+    }
+    useEffect(() => { alive.current = true; void loadStatus(); return () => { alive.current = false } }, [])
+
+    const install = async () => {
+      if (busy) return
+      setBusy('install'); setNotice({ error: false, text: tr('installing') })
+      try {
+        const res = await request('/eco/install', { method: 'POST', headers: JSON_HEADERS, body: '{}' })
         if (!alive.current) return
-        setStatus(result)
-        if (Array.isArray(result?.domains) && selected.length === 0) {
-          setSelected(result.domains.map(d => d.id))
-        }
+        setStatus(res)
+        setNotice({ error: false, text: `${tr('installOk')}${res?.version ? ` (v${res.version})` : ''}` })
       } catch (err) {
-        if (alive.current) setStatusError(tr('failed') + (err?.message ? ` (${err.message})` : ''))
-      } finally {
-        if (alive.current) setChecking(false)
-      }
+        if (!alive.current) return
+        const code = err?.message
+        const text = code === 'checksum_mismatch' ? tr('err_checksum')
+          : code === 'unsupported_platform' ? tr('err_platform') : tr('err_install')
+        setNotice({ error: true, text })
+      } finally { if (alive.current) setBusy('') }
     }
 
-    useEffect(() => {
-      alive.current = true
-      void loadStatus()
-      return () => { alive.current = false }
-    }, [])
-
-    const toggleDomain = id => {
-      setSelected(prev => prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id])
+    const applyWorkspace = async () => {
+      if (busy || !account?.id) return
+      setBusy('apply'); setNotice(null)
+      try {
+        await request('/eco/apply-workspace', { method: 'POST', headers: JSON_HEADERS, body: JSON.stringify({ accountId: account.id }) })
+        if (alive.current) setNotice({ error: false, text: tr('applyOk') })
+      } catch {
+        if (alive.current) setNotice({ error: true, text: tr('err_apply') })
+      } finally { if (alive.current) setBusy('') }
     }
 
     const generate = async () => {
-      if (generating) return
-      setGenerating(true)
-      setSnippetNotice(null)
+      setBusy('gen'); setNotice(null)
       try {
-        const result = await request('/eco/skill-snippet', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'x-dsh-octo-client': '1' },
-          body: JSON.stringify({ kind, includeDomains: selected }),
-        })
-        if (alive.current) setSnippet(typeof result?.snippet === 'string' ? result.snippet : '')
-      } catch (err) {
-        if (alive.current) setSnippetNotice({ error: true, text: tr('failed') + (err?.message ? ` (${err.message})` : '') })
-      } finally {
-        if (alive.current) setGenerating(false)
-      }
-    }
-
-    const copy = async () => {
-      if (!snippet) return
-      try {
-        await navigator.clipboard.writeText(snippet)
-        setSnippetNotice({ error: false, text: tr('copied') })
+        const res = await request('/eco/skill-snippet', { method: 'POST', headers: JSON_HEADERS, body: JSON.stringify({ kind }) })
+        if (alive.current) setSnippet(typeof res?.snippet === 'string' ? res.snippet : '')
       } catch {
-        setSnippetNotice({ error: true, text: tr('copyFailed') })
-      }
+        if (alive.current) setNotice({ error: true, text: tr('err_status') })
+      } finally { if (alive.current) setBusy('') }
     }
 
+    const copy = async text => {
+      try { await navigator.clipboard.writeText(text); setNotice({ error: false, text: tr('copied') }) }
+      catch { setNotice({ error: true, text: tr('copyFail') }) }
+    }
+
+    const ok = status?.available === true
     const domains = Array.isArray(status?.domains) ? status.domains : []
+
     return h('section', { className: 'dsho-eco', 'aria-label': tr('title') },
-      h('style', null, styles),
-      h('div', { className: 'dsho-eco-card' },
-        h('div', { className: 'dsho-eco-row' },
-          h('strong', null, tr('title')),
-          h('span', { className: 'dsho-badge' }, tr('readOnly'))),
-        h('p', { className: 'dsho-muted' }, tr('subtitle')),
-        h('div', { className: 'dsho-eco-row' },
-          status && h('span', { className: 'dsho-badge ' + (status.available ? 'dsho-good' : 'dsho-busy') },
-            tr(status.available ? 'available' : 'unavailable')),
-          status?.command && h('span', { className: 'dsho-muted' }, `${tr('command')}: ${status.command}`),
-          status && h('span', { className: 'dsho-muted' }, `${tr('version')}: ${status.version || tr('unknownVersion')}`),
-          status?.reason && h('span', { className: 'dsho-muted' }, status.reason),
-          h(Button, { type: 'button', variant: 'outline', size: 'sm', disabled: checking, onClick: loadStatus },
-            tr(checking ? 'checking' : 'recheck'))),
-        statusError && h('p', { role: 'alert', className: 'dsho-alert' }, statusError)),
-      h('div', { className: 'dsho-eco-card' },
-        h('strong', null, tr('domainsTitle')),
-        domains.length > 0
-          ? h('ul', { className: 'dsho-eco-domains' }, ...domains.map(domain =>
-            h('li', { key: domain.id, className: 'dsho-eco-domain' },
-              h('strong', null, `${domain.name} (${domain.skill})`),
-              Array.isArray(domain.capabilities) && h('span', { className: 'dsho-muted' }, domain.capabilities.join(' · ')),
-              domain.sideEffectNote && h('span', { className: 'dsho-muted' }, domain.sideEffectNote))))
-          : h('p', { className: 'dsho-muted' }, tr('noDomains'))),
-      h('div', { className: 'dsho-eco-card' },
-        h('strong', null, tr('snippetTitle')),
-        h('div', { className: 'dsho-eco-row' },
-          h(Button, { type: 'button', variant: kind === 'skill' ? 'primary' : 'outline', size: 'sm',
-            'aria-pressed': kind === 'skill', onClick: () => setKind('skill') }, tr('kindSkill')),
-          h(Button, { type: 'button', variant: kind === 'agents' ? 'primary' : 'outline', size: 'sm',
-            'aria-pressed': kind === 'agents', onClick: () => setKind('agents') }, tr('kindAgents')),
-          h(Button, { type: 'button', variant: 'outline', size: 'sm', disabled: generating, onClick: generate },
-            tr(generating ? 'generating' : 'generate')),
-          snippet && h(Button, { type: 'button', variant: 'outline', size: 'sm', onClick: copy }, tr('copy'))),
-        domains.length > 0 && h('div', { className: 'dsho-eco-checks' }, ...domains.map(domain =>
-          h('label', { key: domain.id },
-            h('input', { type: 'checkbox', checked: selected.includes(domain.id), onChange: () => toggleDomain(domain.id) }),
-            domain.name))),
-        snippetNotice && h('p', { role: snippetNotice.error ? 'alert' : 'status', className: snippetNotice.error ? 'dsho-alert' : 'dsho-account-success' }, snippetNotice.text),
-        snippet && h('textarea', { className: 'dsho-eco-snippet', readOnly: true, value: snippet, 'aria-label': tr('snippetTitle') })))
+      h('style', null, css),
+      h('div', { className: 'dsho-card dsho-panel' },
+        h('div', { className: 'dsho-head' },
+          h('div', null, h('h3', null, tr('title')), h('p', { className: 'dsho-muted' }, tr('subtitle'))),
+          status && h('span', { className: 'dsho-badge ' + (ok ? 'dsho-good' : 'dsho-busy') },
+            ok ? `${tr('installed')}${status.version ? ` · v${status.version}` : ''}` : tr('missing'))),
+        h('div', { className: 'dsho-account-buttons' },
+          h(Button, { type: 'button', variant: ok ? 'outline' : 'primary', size: 'sm', disabled: !!busy, onClick: install },
+            busy === 'install' ? tr('installing') : ok ? tr('updateBtn') : tr('installBtn')),
+          h(Button, { type: 'button', variant: 'outline', size: 'sm', disabled: !!busy, onClick: loadStatus },
+            busy === 'check' ? tr('checking') : tr('recheck')),
+          ok && h('span', { className: 'dsho-muted' }, status.managed ? tr('managedTag') : tr('systemTag'))),
+        Notice(React, notice),
+        domains.length > 0 && h('div', { className: 'dsho-panel' },
+          h('span', { className: 'dsho-muted' }, tr('capsTitle')),
+          h('ul', { className: 'dsho-eco-caps' }, ...domains.map(d =>
+            h('li', { key: d.id }, lang === 'zh' ? (d.labelZh || d.name) : d.name))))),
+      ok && account?.id && h('div', { className: 'dsho-card dsho-panel' },
+        h('div', { className: 'dsho-head' },
+          h('div', null, h('h3', null, tr('applyTitle')), h('p', { className: 'dsho-muted' }, tr('applyHint'))),
+          h(Button, { type: 'button', variant: 'primary', size: 'sm', disabled: !!busy, onClick: applyWorkspace },
+            busy === 'apply' ? tr('applying') : tr('applyBtn')))),
+      h('details', { className: 'dsho-card' },
+        h('summary', null, tr('manualTitle')),
+        h('div', { className: 'dsho-panel', style: { marginTop: 10 } },
+          h('div', { className: 'dsho-account-buttons' },
+            ...Object.keys(MANUAL).map(m => h(Button, { key: m, type: 'button', size: 'sm', variant: method === m ? 'primary' : 'outline', onClick: () => setMethod(m) }, m)),
+            h(Button, { type: 'button', size: 'sm', variant: 'outline', onClick: () => copy(MANUAL[method]) }, tr('copy')),
+            h('a', { href: REPO + '/releases', target: '_blank', rel: 'noopener noreferrer', className: 'dsho-muted' }, 'GitHub Releases')),
+          h('pre', null, h('code', null, MANUAL[method])))),
+      h('details', { className: 'dsho-card' },
+        h('summary', null, tr('advancedTitle')),
+        h('div', { className: 'dsho-panel', style: { marginTop: 10 } },
+          h('div', { className: 'dsho-account-buttons' },
+            h(Button, { type: 'button', size: 'sm', variant: kind === 'skill' ? 'primary' : 'outline', onClick: () => setKind('skill') }, 'SKILL.md'),
+            h(Button, { type: 'button', size: 'sm', variant: kind === 'agents' ? 'primary' : 'outline', onClick: () => setKind('agents') }, 'AGENTS.md'),
+            h(Button, { type: 'button', size: 'sm', variant: 'outline', disabled: !!busy, onClick: generate }, tr('generate')),
+            snippet && h(Button, { type: 'button', size: 'sm', variant: 'outline', onClick: () => copy(snippet) }, tr('copy'))),
+          snippet && h('textarea', { readOnly: true, value: snippet }))))
   }
 }

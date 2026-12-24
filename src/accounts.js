@@ -28,7 +28,7 @@ import {
   backupSqliteAtomic,
 } from './review-queue.js'
 import { ProactivePushBridge, validateRoute } from './proactive-push.js'
-import { detectOctoCli, generateEcoAgentsSnippet, generateEcoSkillSnippet } from './eco-cli.js'
+import { detectOctoCli, generateEcoAgentsSnippet, generateEcoSkillSnippet, installOctoCli, applyEcoToWorkspace } from './eco-cli.js'
 import { validateChannelOverride } from './channel-overrides.js'
 import { AccountTelemetry } from './telemetry.js'
 
@@ -118,7 +118,28 @@ export class Accounts {
     this.lifetime = new AbortController()
     this.ops = Promise.resolve()
     this.status = 'disabled'
+    this.changeListeners = new Set()
+    this.overviewVersion = 1
+    this.overviewCache = null
+    this.lastReconcileAt = 0
 
+  }
+
+  get ecoBinDir() { return this.baseRoot ? join(this.baseRoot, 'bin') : undefined }
+
+  subscribeChanges(listener) {
+    if (typeof listener !== 'function') return () => {}
+    this.changeListeners.add(listener)
+    return () => this.changeListeners.delete(listener)
+  }
+
+  notifyChange(reason = 'update') {
+    this.overviewVersion = (this.overviewVersion ?? 0) + 1
+    this.overviewCache = null
+    const event = { version: this.overviewVersion, reason, ts: Date.now() }
+    for (const listener of this.changeListeners) {
+      try { listener(event) } catch {}
+    }
   }
 
   get vault() { return this.ctx.get('credentials') }
@@ -374,11 +395,17 @@ export class Accounts {
         if (line === 'octo_ws_connected' || line === 'octo_poll_ok') {
           const justConnected = runtime.status !== 'online'
           runtime.status = 'online'
-          if (justConnected) queueMicrotask(() => this.refreshNavigation())
+          if (justConnected) {
+            this.notifyChange('status')
+            queueMicrotask(() => this.refreshNavigation())
+          }
         }
         else if (line.startsWith('octo_ws_retry_') || line.startsWith('octo_poll_')) {
           if (line.startsWith('octo_ws_retry_')) telemetry.recordWsReconnect()
-          runtime.status = 'reconnecting'
+          if (runtime.status !== 'reconnecting') {
+            runtime.status = 'reconnecting'
+            this.notifyChange('status')
+          }
         }
         if (line !== 'octo_poll_ok') this.log.info(line + ' account=' + record.id)
       },
@@ -457,7 +484,10 @@ export class Accounts {
 
   async reconcileSessions(onlyRuntime) {
     if (onlyRuntime) return this.reconcileSessionRuntimes([onlyRuntime])
+    const now = Date.now()
+    if (this.lastReconcileAt && now - this.lastReconcileAt < 30_000) return
     if (!this.sessionReconciliation) {
+      this.lastReconcileAt = now
       this.sessionReconciliation = this.reconcileSessionRuntimes([...this.runtimes.values()])
         .finally(() => { this.sessionReconciliation = undefined })
     }
@@ -565,10 +595,14 @@ export class Accounts {
   }
 
   overview() {
+    const now = Date.now()
+    if (this.overviewCache && this.overviewCache.version === this.overviewVersion && now < this.overviewCache.expiresAt) {
+      return this.overviewCache.data
+    }
     const rows = [...this.records.values()].filter(record => !record.removed).map(record => this.publicAccount(record))
     const accounts = rows.map(({ conversations, ...account }) => account)
     const selected = accounts[0]
-    return {
+    const data = {
       accounts, assistants: [...this.assistants.values()].map(({ agentsMd, soulMd, ...assistant }) => ({
         ...assistant, boundAccountId: accounts.find(account => account.assistantId === assistant.id)?.id,
       })),
@@ -592,6 +626,8 @@ export class Accounts {
         })
       }),
     }
+    this.overviewCache = { version: this.overviewVersion, expiresAt: now + 2000, data }
+    return data
   }
 
   saveServer(input) {
@@ -609,6 +645,7 @@ export class Accounts {
       } finally { try { unlinkSync(pending) } catch {} }
       this.pendingEndpoint = endpoint
       this.revision = id()
+      this.notifyChange('server')
       return this.overview()
     })
   }
@@ -742,6 +779,7 @@ export class Accounts {
     this.records = records
     this.assistants = assistants
     this.revision = id()
+    this.notifyChange('persist')
   }
 
   hostFor(record, config) {
@@ -952,6 +990,7 @@ export class Accounts {
         const config = this.runtimeConfig(record, runtime.settings.config)
         runtime.worker.reconfigure(config, this.hostFor(record, config))
       }
+      this.notifyChange('rules')
       return { config: channelView(runtime.settings.config), revision: runtime.settings.revision(), overview: this.overview() }
     })
   }
@@ -996,6 +1035,7 @@ export class Accounts {
       const botCommands = await setBotCommands({ apiBase: this.endpoint, token, fetchImpl: this.fetchImpl },
         input.action, this.lifetime.signal)
       this.revision = id()
+      this.notifyChange('commands')
       return { ...this.overview(), botCommands }
     })
   }
@@ -1171,6 +1211,7 @@ export class Accounts {
         runtime.store.upsertProactiveRoute(route)
       }
       this.revision = id()
+      this.notifyChange('proactive')
       return this.listProactiveRoutes(accountId)
     })
   }
@@ -1206,12 +1247,23 @@ export class Accounts {
   }
 
   ecoCliStatus(options = {}) {
-    return detectOctoCli(options)
+    return detectOctoCli({ ...(this.ecoBinDir ? { binDir: this.ecoBinDir } : {}), ...options })
+  }
+
+  async installEcoCli(signal) {
+    if (!this.ecoBinDir) fail('eco_unavailable')
+    return installOctoCli({ binDir: this.ecoBinDir, fetchImpl: this.fetchImpl, signal })
+  }
+
+  applyEcoToAccountWorkspace(accountId) {
+    const record = this.record(accountId)
+    const status = this.ecoCliStatus()
+    return applyEcoToWorkspace(record.cwd, status)
   }
 
   ecoSkillSnippet(accountId, kind = 'skill') {
     if (accountId !== undefined && accountId !== null) this.record(accountId)
-    const status = detectOctoCli()
+    const status = this.ecoCliStatus()
     if (kind === 'agents') return generateEcoAgentsSnippet(status)
     return generateEcoSkillSnippet(status)
   }
@@ -1279,10 +1331,10 @@ export class Accounts {
       } catch (error) {
         // An ambiguous direct settings write also invalidates chat approvals:
         // an upstream rotation is invisible in the webhook metadata version.
-        if (writing && error?.message === 'webhook_outcome_unknown') this.revision = id()
+        if (writing && error?.message === 'webhook_outcome_unknown') { this.revision = id(); this.notifyChange('webhook') }
         throw error
       }
-      if (writing) this.revision = id()
+      if (writing) { this.revision = id(); this.notifyChange('webhook') }
       signal.throwIfAborted()
       // Deliberately no overview(), persistence, logger, vault writes or worker
       // publication. Only the authenticated HTTP caller gets this result.
