@@ -6,7 +6,7 @@ import { safeProgressText, progressToolName } from './progress-events.js'
 
 const labels = {
   queued: '已收到，等待 DSH 开始处理',
-  running: 'DSH 正在处理',
+  running: '正在处理',
   background: '等待子任务完成',
   responding: '正在生成回复',
   delivering: '正在发送回复与交付文件',

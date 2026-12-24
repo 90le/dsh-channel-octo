@@ -256,6 +256,14 @@ export function registerWeb(ctx, accounts) {
             fallback: 'accounts_unavailable',
           },
           {
+            match: /^\/api\/dsh-channel-octo\/accounts\/(legacy|[a-f0-9-]{36})\/channels$/.exec(target),
+            check: () => typeof accounts.listChannels === 'function' || 'accounts_unavailable',
+            run: m => accounts.listChannels(m[1], {
+              refresh: new URL(req.url ?? '/', 'http://localhost').searchParams.get('refresh') === '1',
+            }),
+            fallback: 'accounts_unavailable',
+          },
+          {
             match: proactiveRoutesRoute,
             check: () => typeof accounts.listProactiveRoutes === 'function' || 'accounts_unavailable',
             run: m => accounts.listProactiveRoutes(m[1]),

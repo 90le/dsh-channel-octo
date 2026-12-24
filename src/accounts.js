@@ -107,6 +107,7 @@ function savedRecords(path, endpoint) {
 export class Accounts {
   #webhookChat = createWebhookChat()
   #ecoStatusCache = null
+  #channelDiscoveryCache = new Map()
 
   constructor(ctx, deployment, { fetchImpl = fetch, env = process.env } = {}) {
     Object.assign(this, { ctx, deployment, fetchImpl, env })
@@ -1161,13 +1162,77 @@ export class Accounts {
     const runtime = this.runtimes.get(record.id)
     const persisted = runtime?.store?.listChannelOverrides?.() ?? {}
     const merged = { ...persisted, ...(record.channelOverrides ?? {}) }
+    const names = runtime?.store?.navigationNames?.() ?? []
+    const nameMap = new Map(names.map(n => [`${n.type}:${n.address}`, n.name]))
     const channels = (runtime?.store?.sessionRoutes?.() ?? []).map(row => {
       let route
       try { route = row.route.startsWith('[') ? JSON.parse(row.route) : [1, row.route] } catch { return null }
       if (!Array.isArray(route)) return null
-      return { channelType: route[0], channelId: route[1] }
+      const channelType = route[0]
+      const channelId = route[1]
+      return { channelType, channelId, name: nameMap.get(`${channelType}:${channelId}`) ?? '' }
     }).filter(Boolean)
     return { accountId: record.id, accountRevision: this.revision, overrides: merged, channels }
+  }
+
+  async listChannels(accountId, { refresh = false, signal } = {}) {
+    const record = this.record(accountId)
+    const runtime = this.runtimes.get(record.id)
+    const byId = new Map()
+    const names = runtime?.store?.navigationNames?.() ?? []
+    const nameMap = new Map(names.map(n => [`${n.type}:${n.address}`, n.name]))
+    const put = item => {
+      if (!item?.channelId || typeof item.channelId !== 'string') return
+      const existing = byId.get(item.channelId)
+      if (!existing) {
+        byId.set(item.channelId, {
+          channelType: item.channelType ?? 2,
+          channelId: item.channelId,
+          name: item.name || nameMap.get(`${item.channelType}:${item.channelId}`) || '',
+          groupId: item.groupId || '',
+          groupName: item.groupName || '',
+          source: item.source || 'local',
+        })
+      } else {
+        if (!existing.name && item.name) existing.name = item.name
+        if (!existing.groupId && item.groupId) existing.groupId = item.groupId
+        if (!existing.groupName && item.groupName) existing.groupName = item.groupName
+        if (item.source === 'live') existing.source = 'live'
+      }
+    }
+    for (const row of runtime?.store?.sessionRoutes?.() ?? []) {
+      let route
+      try { route = row.route.startsWith('[') ? JSON.parse(row.route) : [1, row.route] } catch { continue }
+      if (!Array.isArray(route)) continue
+      put({ channelType: route[0], channelId: route[1], source: 'local' })
+    }
+    let liveFetched = false
+    const isUserBot = record.botKind !== 'app'
+    if (isUserBot && runtime?.worker?.api && typeof runtime.worker.api.listJoinedChannels === 'function') {
+      const cached = this.#channelDiscoveryCache.get(record.id)
+      let live
+      if (!refresh && cached && Date.now() < cached.expiresAt) {
+        live = cached.value
+        liveFetched = true
+      } else {
+        try {
+          live = await runtime.worker.api.listJoinedChannels(runtime.settings?.config ?? record, signal)
+          this.#channelDiscoveryCache.set(record.id, { value: live, expiresAt: Date.now() + 30_000 })
+          liveFetched = true
+        } catch {
+          live = null
+        }
+      }
+      if (live) {
+        for (const g of live.groups ?? []) put({ ...g, source: 'live' })
+        for (const t of live.topics ?? []) put({ ...t, source: 'live' })
+      }
+    }
+    const channels = [...byId.values()].sort((a, b) => {
+      if (a.channelType !== b.channelType) return a.channelType === 2 ? -1 : b.channelType === 2 ? 1 : a.channelType - b.channelType
+      return (a.name || a.channelId).localeCompare(b.name || b.channelId)
+    })
+    return { accountId: record.id, channels, liveFetched, botKind: record.botKind === 'app' ? 'app' : 'user' }
   }
 
   saveOverride(accountId, input) {

@@ -23,7 +23,7 @@ test('child wait and resumed work keep one live card with heartbeat until final 
   assert.notEqual(f.calls.at(-1).frame.plain, old)
   assert.equal(localCard(f.calls.at(-1).frame.card).byId.get('dsh_progress_details').isVisible, true)
   h.stage('running'); await tick(800)
-  assert.match(f.calls.at(-1).frame.plain, /DSH 正在处理/)
+  assert.match(f.calls.at(-1).frame.plain, /正在处理/)
   h.trace({ kind: 'tool-start', id: 'read', name: 'read', title: '读取子任务结果' })
   h.trace({ kind: 'tool-end', id: 'read', summary: '已读取结果' })
   h.stage('delivering'); await tick(800)
@@ -73,7 +73,7 @@ const template = {
 }
 const compact = { ...template, elements: ['TextBlock', 'Container', 'ColumnSet', 'Image'], actions: ['Action.ToggleVisibility'] }
 const labels = {
-  queued: '已收到，等待 DSH 开始处理', running: 'DSH 正在处理', responding: '正在生成回复',
+  queued: '已收到，等待 DSH 开始处理', running: '正在处理', responding: '正在生成回复',
   completed: '回复已发送', error: '本次回复未完成', stopped: '回复发送待确认',
 }
 

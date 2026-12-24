@@ -314,6 +314,63 @@ export class OctoClient {
     return this.#directoryGroups(config, signal)
   }
 
+  /**
+   * Fetch joined groups and their first page of topics with human-readable names
+   * for UI pickers (Overrides / Proactive push). Read-only; never fails hard for App Bots.
+   */
+  async listJoinedChannels(config, signal, { maxGroups = 30 } = {}) {
+    if (config?.botKind === 'app' || !config?.spaceId || typeof this.#token !== 'string' || !this.#token.startsWith('bf_')) {
+      return { groups: [], topics: [] }
+    }
+    const query = new URLSearchParams({ space_id: config.spaceId })
+    const data = await this.#request('/v1/bot/groups?' + query, undefined, signal, { timeout: 5000 })
+    if (data !== null && !Array.isArray(data)) throw new OctoError('invalid_directory_response')
+    const groupIds = []
+    const seen = new Set()
+    for (const row of data ?? []) {
+      if (!row || typeof row.group_no !== 'string' || !directoryGroupId.test(row.group_no)) continue
+      if (row.space_id && row.space_id !== config.spaceId) continue
+      if (seen.has(row.group_no)) continue
+      seen.add(row.group_no)
+      groupIds.push(row.group_no)
+      if (groupIds.length >= maxGroups) break
+    }
+    const groups = []
+    const topics = []
+    for (let i = 0; i < groupIds.length; i += 5) {
+      const batch = groupIds.slice(i, i + 5)
+      const results = await Promise.allSettled(batch.map(async groupId => {
+        let groupName = ''
+        try {
+          const info = await this.#request('/v1/bot/groups/' + encodeURIComponent(groupId), undefined, signal, { timeout: 4000 })
+          if (info && typeof info.name === 'string' && info.name.trim()) {
+            groupName = info.name.trim()
+            this.#rememberChannelName(2, groupId, groupName)
+          }
+        } catch {}
+        const groupTopics = []
+        try {
+          const tq = new URLSearchParams({ page_index: '1', page_size: '20' })
+          const td = await this.#request('/v1/bot/groups/' + encodeURIComponent(groupId) + '/threads?' + tq, undefined, signal, { timeout: 4000 })
+          for (const row of Array.isArray(td?.list) ? td.list : []) {
+            if (!row || typeof row.channel_id !== 'string' || row.channel_type !== 5) continue
+            const name = typeof row.name === 'string' ? row.name.trim() : ''
+            if (name) this.#rememberChannelName(5, row.channel_id, name)
+            groupTopics.push({ channelType: 5, channelId: row.channel_id, groupId, groupName, name })
+          }
+        } catch {}
+        return { group: { channelType: 2, channelId: groupId, name: groupName }, topics: groupTopics }
+      }))
+      for (const r of results) {
+        if (r.status === 'fulfilled') {
+          groups.push(r.value.group)
+          topics.push(...r.value.topics)
+        }
+      }
+    }
+    return { groups, topics }
+  }
+
   async #directoryGroups(config, signal) {
     const query = new URLSearchParams({ space_id: config.spaceId })
     const data = await this.#request('/v1/bot/groups?' + query, undefined, signal, { timeout: 5000 })

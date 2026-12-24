@@ -322,6 +322,7 @@ export function createStudioView(React, primitives, deps = {}) {
     const [tab, setTabState] = useState(initialTab)
     const [selectedId, setSelectedId] = useState('')
     const [ecoStatus, setEcoStatus] = useState(null)
+    const [accountOptions, setAccountOptions] = useState(null)
     const [checklistOpen, setChecklistOpen] = useState(false)
 
     const setTab = next => { setTabState(next); onTabChange?.(next) }
@@ -332,6 +333,9 @@ export function createStudioView(React, primitives, deps = {}) {
       let stopped = false
       request?.('/eco/cli-status', { headers: HEADERS })
         .then(res => { if (!stopped && res && typeof res === 'object') setEcoStatus(res) })
+        .catch(() => {})
+      request?.('/account-options', { headers: HEADERS })
+        .then(res => { if (!stopped && res && typeof res === 'object') setAccountOptions(res) })
         .catch(() => {})
       return () => { stopped = true }
     }, [])
@@ -452,7 +456,7 @@ export function createStudioView(React, primitives, deps = {}) {
             ? h(React.Fragment, null,
               h(QuickRulesEditor, { account: current, request, publish, refresh, lang }),
               h('div', { className: 'dsho-card' },
-                h(OverridesView, { accountId: current.id, options: null, request, lang, disabled: !data.canManage })))
+                h(OverridesView, { accountId: current.id, options: accountOptions, request, lang, disabled: !data.canManage })))
             : h('div', { className: 'dsho-empty' }, h('strong', null, tr('noBotTitle')), h('p', { className: 'dsho-muted' }, tr('noBotDesc')))),
 
         tab === 'proactive' && h(ProactiveView, {

@@ -13,6 +13,7 @@
 - `v1.6.0`：**全新独立 Octo 工作台（`studio-view.js`）+ 左侧栏原生入口**（注册 DSH `0.3.x` `sidebar.panellist` / `sidebar.panellist.trailing` / `main` 插槽，兼容 `0.2.x` 设置入口与底栏快捷按钮）；小白友好 3 步上手清单、KPI 卡片、可视化单选规则卡片（零黑话）；`ui-kit.js` 共享设计系统重构 `eco-view` / `ops-view` / `overrides-view` / `proactive-view`；`ecoCliStatus()` 60s 内存缓存 + GitHub 新版检测（`GET /eco/check-update`）+ 多工作区批量同步 `AGENTS.md`；Doctor 新增第 8 项 `eco_cli` 只读体检。
 - `v1.7.0`：**模块化瘦身与基准门禁**（抽离纯叶子 `src/card-schema.js` 供 `octo-cards.js` 与 `display-card.js` 共享；重构 `src/web.js` 声明式 `guardedGets` 路由表与统一 `replyError`；新增 `scripts/bench.mjs` / `npm run bench` 性能基准脚本）。
 - `v1.8.0`：**自动化与富媒体闭环**（新增纯叶子 `src/eco-cards.js` 将 `octo-cli` JSON 结果自动转换为脱敏 DISPLAY 卡片；新增 `src/handoff-summary.js` 支持 `/new` 前可选交接摘要且严格脱敏；`src/outbound-text.js` 新增 `composeRichMediaPlan` 智能图文混排决策）。
+- `v1.9.0`：**实时群聊/子区发现与配置页 100× 重设计**（新增 `OctoClient.listJoinedChannels()` 与 `GET /accounts/:id/channels` 实时拉取 Bot 已加入群聊与子区名称并带 30s 缓存；全面重做 `overrides-view.js` 支持添加/编辑多个群定制 + 搜索筛选点击选择 + 真实模型/预设下拉 + 保存并继续添加；`account-editor.js` 新增 3 步添加向导条并收敛重复面板；`account-view.js` 升级Bot卡片化列表；`proactive-view.js` 支持一键拉取 Bot 群聊）。
 
 ---
 

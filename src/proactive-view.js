@@ -4,7 +4,8 @@ const dict = {
   title: ['主动推送路由', 'Proactive push routes'],
   hint: ['允许外部系统或定时任务主动给指定频道发消息，自动受限流、静默时段和权限保护。',
     'Allow scheduled jobs or external tools to push messages with rate limits, quiet hours and live permission checks.'],
-  refresh: ['刷新', 'Refresh'], add: ['保存路由', 'Save route'], remove: ['删除', 'Delete'],
+  refresh: ['刷新', 'Refresh'], fetchGroups: ['拉取 Bot 群聊', 'Fetch bot groups'],
+  add: ['保存路由', 'Save route'], remove: ['删除', 'Delete'],
   sendTest: ['发送测试', 'Send test'], empty: ['暂未登记推送路由；在下方选择频道即可添加。', 'No routes registered yet. Add one below.'],
   pickKnown: ['从已有会话快速填入', 'Fill from existing conversation'],
   channelType: ['频道类型', 'Channel type'], channelId: ['频道 ID', 'Channel ID'],
@@ -22,6 +23,7 @@ export function createProactiveView(React, { Button, Input }) {
   return function ProactiveView({ accountId, conversations = [], request, lang = 'zh', disabled = false }) {
     const tr = makeTr(dict, lang)
     const [routes, setRoutes] = useState([])
+    const [liveChannels, setLiveChannels] = useState([])
     const [busy, setBusy] = useState(false)
     const [notice, setNotice] = useState(null)
     const [form, setForm] = useState({ channelType: '2', channelId: '', label: '', maxRate: '10', quietStart: '', quietEnd: '', testText: '来自 DSH Octo 的主动推送测试消息。' })
@@ -72,13 +74,36 @@ export function createProactiveView(React, { Button, Input }) {
       finally { setBusy(false) }
     }
 
-    const known = (Array.isArray(conversations) ? conversations : []).filter(c => (!c.accountId || c.accountId === accountId) && c.address)
+    const fetchLiveChannels = async () => {
+      if (!accountId) return
+      setBusy(true); setNotice(null)
+      try {
+        const res = await request(`/accounts/${accountId}/channels?refresh=1`, { headers: HEADERS })
+        setLiveChannels(Array.isArray(res?.channels) ? res.channels : [])
+      } catch (err) { setNotice({ error: true, text: `${tr('failed')} (${err?.message || ''})` }) }
+      finally { setBusy(false) }
+    }
+
+    const mergedKnown = new Map()
+    for (const c of Array.isArray(conversations) ? conversations : []) {
+      if ((!c.accountId || c.accountId === accountId) && c.address) {
+        mergedKnown.set(`${c.type}:${c.address}`, { type: c.type, address: c.address, name: c.name || c.groupName || '' })
+      }
+    }
+    for (const c of liveChannels) {
+      if (c.channelId) {
+        mergedKnown.set(`${c.channelType}:${c.channelId}`, { type: c.channelType, address: c.channelId, name: c.name || c.groupName || '' })
+      }
+    }
+    const known = [...mergedKnown.values()]
 
     return h('section', { className: 'dsho-panel', 'aria-label': tr('title') },
       h('div', { className: 'dsho-card dsho-panel' },
         h('div', { className: 'dsho-head' },
           h('div', null, h('h3', null, tr('title')), h('p', { className: 'dsho-muted' }, tr('hint'))),
-          h(Button, { type: 'button', variant: 'outline', size: 'sm', disabled: busy, onClick: load }, tr('refresh'))),
+          h('div', { className: 'dsho-account-buttons' },
+            h(Button, { type: 'button', variant: 'outline', size: 'sm', disabled: busy, onClick: fetchLiveChannels }, tr('fetchGroups')),
+            h(Button, { type: 'button', variant: 'outline', size: 'sm', disabled: busy, onClick: load }, tr('refresh')))),
         routes.length === 0 ? h('p', { className: 'dsho-muted' }, tr('empty'))
           : h('ul', { className: 'dsho-account-items' }, ...routes.map(r =>
             h('li', { key: r.routeId, className: 'dsho-account-line' },
@@ -96,12 +121,12 @@ export function createProactiveView(React, { Button, Input }) {
             value: '',
             onChange: e => {
               const hit = known.find(c => `${c.type}:${c.address}` === e.target.value)
-              if (hit) set({ channelType: String(hit.type), channelId: hit.address, label: hit.name || hit.groupName || '' })
+              if (hit) set({ channelType: String(hit.type), channelId: hit.address, label: hit.name || '' })
             },
           },
           h('option', { value: '' }, '—'),
           ...known.map(c => h('option', { key: `${c.type}:${c.address}`, value: `${c.type}:${c.address}` },
-            `[${typeLabel(c.type)}] ${c.name || c.groupName || c.address}`)))),
+            `[${typeLabel(c.type)}] ${c.name || c.address}`)))),
         h('div', { className: 'dsho-grid' },
           Field(React, tr('channelType'), h('select', { value: form.channelType, onChange: e => set({ channelType: e.target.value }), disabled: busy || disabled },
             h('option', { value: '1' }, tr('dm')), h('option', { value: '2' }, tr('group')), h('option', { value: '5' }, tr('topic')))),

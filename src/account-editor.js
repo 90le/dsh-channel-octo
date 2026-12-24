@@ -1,5 +1,4 @@
 import { createWorkspaceInstructionEditor } from './workspace-instructions-view.js'
-import { createOverridesView } from './overrides-view.js'
 
 const builtinPolicy = {
   'text-only': ['仅文字（无工具）', 'Text only (no tools)'],
@@ -167,7 +166,6 @@ export function accountFields(account) {
 export function createAccountEditor(React, { Button, Input }) {
   const { createElement: h, useEffect, useId, useRef, useState } = React
   const WorkspaceInstructions = createWorkspaceInstructionEditor(React, { Button })
-  const OverridesView = createOverridesView(React, { Button, Input })
 
   function AccountForm({ account, options, allowCredentials, onVerify, onSave, onCancel,
     onDiagnose, onReconnect, onRemove, t, lang = 'zh', connectionStatus, errorMessage, management, request, canManage }) {
@@ -423,52 +421,60 @@ export function createAccountEditor(React, { Button, Input }) {
       },
     }), editing && hint('labelHint')), true)
     const assistantSettings = h(React.Fragment, null,
-      hint('assistantIntro'),
-      h('div', { className: 'dsho-account-settings' },
-        select('cwd', editing ? 'currentWorkspace' : 'workspace', workspaceItems, draft.cwd, cwd => update({ cwd }),
-          workspaceItems.length ? 'pickWorkspace' : 'noWorkspaces'),
-        select('preset', 'agentPreset', presetItems, draft.agentPreset, agentPreset => update({ agentPreset })),
-        select('model', 'model', modelItems, modelValue, value => {
-          const [provider, model] = value ? JSON.parse(value) : ['', '']
-          update({ provider, model, reasoningEffort: '' })
-        }, 'defaultModel', true),
-        effortItems.length > 0 ? select('effort', 'reasoning', effortItems, draft.reasoningEffort,
-          reasoningEffort => update({ reasoningEffort }), 'defaultEffort', true)
-          : field('effort', 'reasoning', h('select', { id: id + '-effort', disabled: true },
-            h('option', null, tr('effortUnavailable')))),
-        select('policy', 'permission', policyItems, draft.permission, permission => update({ permission }),
-          policyItems.length ? 'pickPolicy' : 'noPolicies'),
-        select('tool-scope', 'toolScope', toolItems, draft.toolScope, toolScope => update({ toolScope }))),
-      hint(toolHint),
-      h('details', { className: 'dsho-account-help' }, h('summary', null, tr('toolScope')),
-        hint(app ? 'appToolScopeHint' : 'toolScopeHint'),
-        policies.some(item => item.disabled) && hint('policyDisabled')),
-      h(WorkspaceInstructions, { key: account?.cwd, lang, request, accountId: account?.id, assistantId: account?.assistantId,
-        cwd: account?.cwd, disabled: !canManage || draft.cwd !== account?.cwd }),
-      editing && h(OverridesView, { accountId: account.id, options, request, lang, disabled: !canManage || locked }))
+      h('div', { className: 'dsho-editor-card' },
+        h('h4', null, tr('assistantTab')),
+        hint('assistantIntro'),
+        h('div', { className: 'dsho-account-settings' },
+          select('cwd', editing ? 'currentWorkspace' : 'workspace', workspaceItems, draft.cwd, cwd => update({ cwd }),
+            workspaceItems.length ? 'pickWorkspace' : 'noWorkspaces'),
+          select('preset', 'agentPreset', presetItems, draft.agentPreset, agentPreset => update({ agentPreset })),
+          select('model', 'model', modelItems, modelValue, value => {
+            const [provider, model] = value ? JSON.parse(value) : ['', '']
+            update({ provider, model, reasoningEffort: '' })
+          }, 'defaultModel', true),
+          effortItems.length > 0 ? select('effort', 'reasoning', effortItems, draft.reasoningEffort,
+            reasoningEffort => update({ reasoningEffort }), 'defaultEffort', true)
+            : field('effort', 'reasoning', h('select', { id: id + '-effort', disabled: true },
+              h('option', null, tr('effortUnavailable')))))),
+      h('div', { className: 'dsho-editor-card' },
+        h('h4', null, tr('permission') + ' · ' + tr('toolScope')),
+        h('div', { className: 'dsho-account-settings' },
+          select('policy', 'permission', policyItems, draft.permission, permission => update({ permission }),
+            policyItems.length ? 'pickPolicy' : 'noPolicies'),
+          select('tool-scope', 'toolScope', toolItems, draft.toolScope, toolScope => update({ toolScope }))),
+        hint(toolHint),
+        h('details', { className: 'dsho-account-help' }, h('summary', null, tr('toolScope')),
+          hint(app ? 'appToolScopeHint' : 'toolScopeHint'),
+          policies.some(item => item.disabled) && hint('policyDisabled'))),
+      editing && h('details', { className: 'dsho-editor-card' },
+        h('summary', { style: { cursor: 'pointer', fontWeight: 600, fontSize: 13 } }, 'AGENTS.md / SOUL.md'),
+        h(WorkspaceInstructions, { key: account?.cwd, lang, request, accountId: account?.id, assistantId: account?.assistantId,
+          cwd: account?.cwd, disabled: !canManage || draft.cwd !== account?.cwd })))
     const messageSettings = h(React.Fragment, null,
-      h('div', { className: 'dsho-account-settings' },
-        select('sender', 'senderPolicy', senderItems, draft.senderPolicy, senderPolicy => update({ senderPolicy })),
-        select('send-mode', 'sendMode', enums([['queue', 'sendQueue'], ['steer', 'sendSteer']]),
-          draft.sendMode, sendMode => update({ sendMode })),
-        draft.senderPolicy === 'allowlist' && field('uids', 'allowedUids', h(React.Fragment, null,
-          h('textarea', { id: id + '-uids', rows: 3, value: uidText, disabled: locked,
-            onChange: event => setUidText(event.target.value),
-            onBlur: () => { if (editing) void save(draft, uidText) } }), hint('allowedUidsHint')), true),
-        select('idle', 'idleMinutes', idleItems, String(draft.idleMinutes),
-          idleMinutes => update({ idleMinutes: Number(idleMinutes) }))),
-      draft.sendMode === 'steer' && hint('sendSteerNote'),
-      h('section', { className: 'dsho-account-section' },
-        h('h3', null, tr('progressSection')),
+      h('div', { className: 'dsho-editor-card' },
+        h('h4', null, tr('messageBehavior')),
+        h('div', { className: 'dsho-account-settings' },
+          select('sender', 'senderPolicy', senderItems, draft.senderPolicy, senderPolicy => update({ senderPolicy })),
+          select('send-mode', 'sendMode', enums([['queue', 'sendQueue'], ['steer', 'sendSteer']]),
+            draft.sendMode, sendMode => update({ sendMode })),
+          draft.senderPolicy === 'allowlist' && field('uids', 'allowedUids', h(React.Fragment, null,
+            h('textarea', { id: id + '-uids', rows: 3, value: uidText, disabled: locked,
+              onChange: event => setUidText(event.target.value),
+              onBlur: () => { if (editing) void save(draft, uidText) } }), hint('allowedUidsHint')), true),
+          select('idle', 'idleMinutes', idleItems, String(draft.idleMinutes),
+            idleMinutes => update({ idleMinutes: Number(idleMinutes) }))),
+        draft.sendMode === 'steer' && hint('sendSteerNote')),
+      h('div', { className: 'dsho-editor-card' },
+        h('h4', null, tr('progressSection')),
         select('progress-expansion', 'progressExpansion', enums([['collapsed', 'progressCollapsed'], ['list', 'progressList'], ['all', 'progressAll']]),
           draft.progressExpansion, progressExpansion => update({ progressExpansion })),
         hint('progressExpansionHint')),
-      h('section', { className: 'dsho-account-section' },
+      h('div', { className: 'dsho-editor-card' },
         checkbox('allowFiles', 'allowFiles', id + '-files-help'),
         hint(draft.allowFiles ? app ? 'appFilesNote' : 'filesNote' : 'filesDisabledNote', { id: id + '-files-help' }),
         !app && draft.allowFiles && checkbox('autoTranscribeVoice', 'autoTranscribeVoice', id + '-voice-help'),
         !app && draft.allowFiles && hint('autoTranscribeVoiceNote', { id: id + '-voice-help' })),
-      h('section', { className: 'dsho-account-section' },
+      h('div', { className: 'dsho-editor-card' },
         h('div', { className: 'dsho-account-settings' },
           select('dm-commands', 'dmCommands', commandItems, draft.dmCommands, dmCommands => update({ dmCommands })),
           !app && select('group-commands', 'groupCommands', commandItems, draft.groupCommands, groupCommands => update({ groupCommands }))),
@@ -525,6 +531,13 @@ export function createAccountEditor(React, { Button, Input }) {
             if (event.key === 'End') next = pages.length - 1
             if (next !== undefined) { event.preventDefault(); setPage(pages[next][0]); document.getElementById(id + '-tab-' + pages[next][0])?.focus() }
           } }, tr(title)))),
+      !editing && h('div', { className: 'dsho-wizard-steps', 'aria-hidden': true },
+        ...pages.map(([key, title], index) => {
+          const isActive = page === key
+          const isDone = (key === 'account' && Boolean(identity)) || (key === 'assistant' && Boolean(draft.cwd))
+          return h('span', { key, className: 'dsho-wizard-step' + (isActive ? ' is-active' : isDone ? ' is-done' : '') },
+            `${isDone && !isActive ? '✓' : index + 1}. ${tr(title)}`)
+        })),
       h('div', { className: 'dsho-account-body', ref: scroll },
         panel('account',
           editing && h('header', { className: 'dsho-account-inspector' },
@@ -532,11 +545,18 @@ export function createAccountEditor(React, { Button, Input }) {
             h('div', { className: 'dsho-account-inspector-copy' },
               h('div', { className: 'dsho-account-inspector-title' },
                 h('h3', null, account.label || tr('unnamed')), connectionStatus), identityDetails(account))),
-          !editing && hint('setupHint'), labelField, credentials, !editing && checkbox('enabled', 'enabled')),
+          !editing && hint('setupHint'),
+          h('div', { className: 'dsho-editor-card' },
+            labelField,
+            credentials,
+            !editing && checkbox('enabled', 'enabled')),
+          !editing && identity && page === 'account' && h('div', { className: 'dsho-account-buttons', style: { justifyContent: 'flex-end' } },
+            h(Button, { type: 'button', variant: 'primary', size: 'sm', onClick: () => setPage('assistant') },
+              lang === 'zh' ? '下一步：选择工作区 →' : 'Next: workspace →'))),
         panel('assistant', assistantSettings),
         panel('messages', messageSettings),
         editing && panel('advanced', management,
-          h('section', { className: 'dsho-account-section' }, h('h3', null, tr('connection')),
+          h('section', { className: 'dsho-editor-card' }, h('h4', null, tr('connection')),
             account.legacy && hint('legacy'),
             h('div', { className: 'dsho-account-buttons' }, ...actions.map(([kind, action]) =>
               h(Button, { key: kind, type: 'button', variant: 'outline', disabled: !!busy,

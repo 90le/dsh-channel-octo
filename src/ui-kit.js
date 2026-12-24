@@ -201,6 +201,46 @@ export const UI_KIT_STYLES = `
   border:1px solid color-mix(in srgb,var(--dsho-accent) 22%,transparent);
 }
 .dsho-quick-actions { display:flex; flex-wrap:wrap; gap:8px; }
+.dsho-picker-bar { display:flex; align-items:center; flex-wrap:wrap; gap:8px; }
+.dsho-picker-list {
+  display:grid; grid-template-columns:repeat(auto-fill, minmax(min(220px,100%), 1fr));
+  gap:8px; max-height:220px; overflow-y:auto; padding:2px;
+}
+.dsho-picker-item {
+  display:grid; gap:3px; text-align:start; padding:10px 12px;
+  border:1px solid var(--dsho-edge); border-radius:10px;
+  background:var(--dsho-surface); color:inherit; font:inherit; cursor:pointer;
+  transition:border-color .15s, background .15s; min-width:0;
+}
+.dsho-picker-item:hover { background:var(--dsho-row); }
+.dsho-picker-item.is-selected {
+  border-color:var(--dsho-accent);
+  background:color-mix(in srgb,var(--dsho-accent) 9%,var(--dsho-surface));
+  box-shadow:0 0 0 1px var(--dsho-accent);
+}
+.dsho-picker-item strong { font-size:13px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.dsho-picker-item span { font-size:11px; color:var(--dsho-muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.dsho-override-card {
+  display:flex; align-items:flex-start; justify-content:space-between; flex-wrap:wrap; gap:12px;
+  padding:13px 15px; border:1px solid var(--dsho-edge); border-radius:12px; background:var(--dsho-surface);
+}
+.dsho-override-meta { display:grid; gap:6px; min-width:0; flex:1 1 220px; }
+.dsho-tag-row { display:flex; flex-wrap:wrap; gap:5px; }
+.dsho-wizard-steps {
+  display:flex; align-items:center; gap:6px; flex-wrap:wrap;
+  padding:10px 24px; border-bottom:1px solid var(--dsho-edge); background:var(--dsho-row);
+}
+.dsho-wizard-step {
+  display:inline-flex; align-items:center; gap:6px; font-size:12px; color:var(--dsho-muted);
+  padding:4px 10px; border-radius:999px;
+}
+.dsho-wizard-step.is-active { background:var(--dsho-accent); color:#fff; font-weight:600; }
+.dsho-wizard-step.is-done { color:var(--dsho-good); font-weight:600; }
+.dsho-editor-card {
+  display:grid; gap:12px; padding:14px 16px; border:1px solid var(--dsho-edge);
+  border-radius:12px; background:var(--dsho-surface);
+}
+.dsho-editor-card h4 { margin:0; font-size:13px; font-weight:650; }
 @media (max-width:640px) {
   .dsho-studio { padding:14px 12px 44px; }
   .dsho-studio-hero { padding:14px 16px; }

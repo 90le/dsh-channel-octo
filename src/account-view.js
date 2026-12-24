@@ -21,10 +21,14 @@ button.dsho-account-platform { cursor:pointer; }
 .dsho-account-roster .dsho-account-items { gap:8px; padding:0 14px 14px; }
 .dsho-account-roster .dsho-account-items[hidden] { display:none; }
 .dsho-account-roster .dsho-account-line {
-  display:grid; grid-template-columns:minmax(0,1fr) auto auto auto; align-items:center; gap:12px;
-  min-height:48px; padding:10px 12px; border-radius:8px; background:color-mix(in srgb,currentColor 7%,transparent);
+  display:grid; grid-template-columns:minmax(0,1fr) auto auto auto; align-items:center; gap:14px;
+  min-height:58px; padding:12px 14px; border-radius:12px; border:1px solid var(--dsho-edge);
+  background:var(--dsw-alias-bg-layer-1,Canvas); transition:border-color .15s, background .15s;
 }
-.dsho-account-roster .dsho-account-line:hover { background:var(--dsw-alias-interactive-bg-hover,var(--dsho-row)); }
+.dsho-account-roster .dsho-account-line:hover {
+  border-color:color-mix(in srgb,var(--dsw-alias-brand-primary,#4b7cff) 45%,var(--dsho-edge));
+  background:var(--dsw-alias-interactive-bg-hover,var(--dsho-row));
+}
 .dsho-account-rename { display:block; width:100%; min-width:0; padding:0; border:0; background:none; color:inherit; font:inherit; font-size:13px; font-weight:500; text-align:start; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; cursor:text; }
 .dsho-account-rename:hover { color:var(--dsw-alias-brand-primary,#4b7cff); }
 .dsho-account-name input { box-sizing:border-box; width:100%; min-width:0; height:30px; padding:4px 7px; border:1px solid var(--dsho-edge); border-radius:6px; background:var(--dsho-soft); color:inherit; font:inherit; }
@@ -426,7 +430,11 @@ export function createAccountView(React, primitives, { request, status, label })
       noAdd && h('p', { className: 'dsho-muted dsho-account-list-note' }, noAdd),
       h('ul', { id: rosterId, className: 'dsho-account-items', hidden: !open }, ...accounts.map(account =>
         h('li', { className: 'dsho-account-line', key: account.id },
-          h(AccountName, { account, tr, disabled: !!busy || !data.canManage, rename }),
+          h('div', { style: { display: 'grid', gap: 3, minWidth: 0 } },
+            h('div', { style: { display: 'flex', alignItems: 'center', gap: 7, minWidth: 0 } },
+              h(AccountName, { account, tr, disabled: !!busy || !data.canManage, rename }),
+              h('span', { className: 'dsho-pill' }, account.botKind === 'app' ? (lang === 'zh' ? '应用 Bot' : 'App Bot') : (lang === 'zh' ? '用户 Bot' : 'User Bot'))),
+            account.cwd && h('span', { className: 'dsho-muted', style: { fontSize: 11, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, account.cwd)),
           account.metrics && (account.metrics.activeTurns > 0 || account.metrics.reviewCount > 0 || account.metrics.avgTtftMs != null)
             ? h('span', { className: 'dsho-muted', style: { fontSize: 11, whiteSpace: 'nowrap' } }, [
               account.metrics.activeTurns > 0 ? (lang === 'zh' ? `运行 ${account.metrics.activeTurns}` : `run ${account.metrics.activeTurns}`) : null,
