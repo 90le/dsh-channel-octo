@@ -17,6 +17,9 @@ const expected = [
   { command: 'status', description: '查看当前会话状态' },
   { command: 'new', description: '开始新会话' },
   { command: 'stop', description: '停止当前频道正在处理的任务' },
+  { command: 'rules', description: '查看当前频道规则' },
+  { command: 'tools', description: '查看当前频道可用工具' },
+  { command: 'model', description: '查看或切换当前频道模型' },
 ]
 
 test('menu is a fixed copy of supported command metadata; only explicit clear yields []', () => {
@@ -322,7 +325,7 @@ test('HTTP owner-session gate, CSRF headers, method, revision and account guards
   const result = await invoke({ id, body, headers: { 'sec-fetch-site': 'same-origin' } })
   assert.equal(result.status, 200)
   assert.equal(result.headers['Cache-Control'], 'no-store')
-  assert.deepEqual(result.data.botCommands, { action: 'publish', count: 4 })
+  assert.deepEqual(result.data.botCommands, { action: 'publish', count: expected.length })
   assert.equal(calls.length, 2)
   assert.equal((await web(accounts, () => 403)({ id, body })).status, 403)
   assert.equal(calls.length, 2)
