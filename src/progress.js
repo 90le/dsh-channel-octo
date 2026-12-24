@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { decimalId, OctoError } from './octo.js'
-import { isWafBlocked } from './api-errors.js'
+import { decimalId } from './octo-primitives.js'
+import { OctoError, isWafBlocked } from './api-errors.js'
 import { ProgressTimeline } from './progress-timeline.js'
 import { safeProgressText, progressToolName } from './progress-events.js'
 

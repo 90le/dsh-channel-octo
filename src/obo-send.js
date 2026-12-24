@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { validToken, validUid } from './config.js'
-import { channelSequence, decimalId, permitsRoute } from './octo.js'
+import { channelSequence, decimalId, permitsRoute } from './octo-primitives.js'
 import { officialApiErrorCode } from './api-errors.js'
 import { ruleScope } from './rules.js'
 

@@ -48,11 +48,12 @@ test('missing permission, incompatible response and oversized rule stop before a
     [() => Response.json({ message: 'incompatible' }), 'rules_invalid_rule_document'],
     [() => Response.json({ content: 'x'.repeat(10241), version: 1 }), 'rules_invalid_rule_document'],
   ]
+  const childPath = '/api/v1/bot/groups/' + group + '/threads/' + thread + '/md'
   for (const [response, issue] of cases) {
-    let calls = 0
+    const hits = []
     const api = new OctoClient({
       apiBase: 'https://fixture.invalid/api', token: 'bf_fixture',
-      fetchImpl: async () => { calls++; return response() },
+      fetchImpl: async url => { hits.push(new URL(url).pathname); return response() },
     })
     const statuses = []
     const worker = new Worker({
@@ -62,7 +63,7 @@ test('missing permission, incompatible response and oversized rule stop before a
     })
     await worker.process({ seq: 1, state: 'queued', channel_type: 5, channel_id: address, sender: 'human' }, signal)
     assert.deepEqual(statuses, [[1, issue]])
-    assert.equal(calls, 1) // no parent fallback after a rejected topic lookup
+    assert.deepEqual(hits.filter(path => path.endsWith('/md')), [childPath]) // no parent fallback after a rejected topic lookup
   }
 })
 
