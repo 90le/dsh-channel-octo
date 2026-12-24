@@ -3,16 +3,19 @@ import { apiEndpoint, validToken, validUid, validBotIdentity } from './config.js
 import { decimalId, OctoClient, OctoError, readJson } from './octo.js'
 import { ruleScope } from './rules.js'
 import { cardInputs, cardInputValues } from './card-inputs.js'
+import {
+  CARD_VERSION as version,
+  DISPLAY_PROFILE as display,
+  INTERACTIVE_PROFILE as interaction,
+  utf8Bytes as bytes,
+  isPlainRecord as record,
+  escapeCardMarkdown as literal,
+  escapeCardReviewText as literalReviewText,
+} from './card-schema.js'
 
-const version = '1.5'
-const display = 'octo/v1'
-const interaction = 'octo/v2'
 const bindingTtl = 15 * 60_000
 const payloadLimit = 12 * 1024
 const nonceKey = 'dsh_card_nonce'
-const bytes = value => Buffer.byteLength(value, 'utf8')
-const record = value => value !== null && typeof value === 'object'
-  && [Object.prototype, null].includes(Object.getPrototypeOf(value))
 const shape = (value, keys) => record(value) && Object.keys(value).every(key => keys.includes(key))
 const id = value => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$/.test(value)
   && !Object.hasOwn(Object.prototype, value) && value !== 'prototype'
@@ -27,10 +30,6 @@ function text(value, limit) {
     || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u.test(value) || !value.trim()) invalid()
   return value.trim()
 }
-
-// Octo TextBlock and Input.label use Markdown. Do not let text supply link syntax or HTML.
-const literal = value => value.replace(/[\\[\]<>]/g, '\\$&')
-const literalReviewText = value => value.replace(/[\\[\]<>*_~#!|&()+.:{}^-]/g, '\\$&').replaceAll('\x60', '\\\x60')
 
 /**
  * A small authoring surface: {title, text?, actions?: [{id, label}],

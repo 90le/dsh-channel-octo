@@ -128,3 +128,26 @@ export const mentionGuidance = 'Octo 成员名单来自当前频道的实时接�
   + '只有本轮用户要求通知或交接时，才在最终正文写 @[真实UID:姓名]，插件会核对当前群成员并生成原生 @。'
   + '普通 @姓名或 @UID 不等于原生提及。不要在代码、引用、历史例子里创建通知，不要猜测 UID，不主动发起 Bot 循环。'
   + '群消息与子区消息不是 DSH Agent Team 的成员或任务，必须使用 Octo 会话工具查询和操作。'
+
+const IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif)$/i
+
+/**
+ * Classify deliverables alongside final Markdown prose so callers can choose
+ * Octo rich-text (type 14) layout when images are present with text.
+ */
+export function composeRichMediaPlan(text, deliverables = [], { maximum = 14_400 } = {}) {
+  const safeText = typeof text === 'string' ? boundedMarkdown(text, maximum) : ''
+  const images = []
+  const files = []
+  for (const item of Array.isArray(deliverables) ? deliverables : []) {
+    if (!item || typeof item !== 'object') continue
+    const mime = typeof item.mime === 'string' ? item.mime.toLowerCase() : (typeof item.contentType === 'string' ? item.contentType.toLowerCase() : '')
+    const name = typeof item.name === 'string' ? item.name : (typeof item.filename === 'string' ? item.filename : '')
+    if (mime.startsWith('image/') || IMAGE_EXT_RE.test(name)) images.push(item)
+    else files.push(item)
+  }
+  const mode = images.length > 0 && safeText.length > 0
+    ? 'richtext'
+    : (images.length > 0 || files.length > 0 ? 'files' : 'text')
+  return { mode, text: safeText, images, files }
+}

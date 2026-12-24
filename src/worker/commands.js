@@ -4,6 +4,7 @@ import { deferredFormSpecs } from '../deferred-forms.js'
 import { OCTO_STOP, isValidModelArg } from '../im-controls.js'
 import { operationAvailable } from '../channel-operation-policy.js'
 import { validateChannelOverride } from '../channel-overrides.js'
+import { buildHandoffSummary } from '../handoff-summary.js'
 
 export const safeCommand = (config, job) => (job.channel_type === 1
   ? config.dmCommands === 'safe' && (job.sender === config.ownerUid || config.allowed.has(job.sender))
@@ -77,8 +78,15 @@ export const commandMethods = {
   async handleCommand(command, commandArg, { config, channelConfig, channelType, recipient, route, job, conversation, toolsAllowed, signal }) {
     if (command === 'help') return textCommands.help
     if (command === 'new') {
+      let handoffText = ''
+      if (config.handoffOnNew === true && typeof this.store?.recentTurns === 'function') {
+        try {
+          const summary = buildHandoffSummary(this.store.recentTurns(conversation, 5))
+          if (summary.count > 0) handoffText = `\n\n上轮交接摘要：\n${summary.text}`
+        } catch {}
+      }
       this.store.session(conversation, config.idleMinutes, Date.now(), true)
-      return textCommands.new
+      return handoffText ? `${textCommands.new}${handoffText}` : textCommands.new
     }
     if (command === 'compact') {
       const session = this.store?.session?.(conversation, config.idleMinutes)

@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { lstatSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { resolveConfig } from './config.js'
-import { detectOctoCli, generateEcoAgentsSnippet, generateEcoSkillSnippet } from './eco-cli.js'
+import { detectOctoCli, generateEcoAgentsSnippet, generateEcoSkillSnippet, checkOctoCliUpdate } from './eco-cli.js'
 import { redactSecrets } from './review-queue.js'
 import { webhookErrors } from './webhook-admin.js'
 import { atomicWriteJson, readPrivateJson } from './io-utils.js'
@@ -12,6 +12,7 @@ const uiFiles = [
   'ui-kit.js', 'workspace-instructions-view.js', 'assistant-view.js', 'account-editor.js',
   'account-view.js', 'webhook-view.js', 'webhook-chat-view.js', 'doctor-view.js',
   'review-view.js', 'eco-view.js', 'overrides-view.js', 'proactive-view.js', 'ops-view.js',
+  'studio-view.js',
 ]
 const rawModules = Object.fromEntries(uiFiles.map(file => [file, readFileSync(new URL('./' + file, import.meta.url), 'utf8')]))
 const uiVersion = uiFiles.reduce((hash, file) => hash.update(rawModules[file]), createHash('sha256')).digest('hex').slice(0, 16)
@@ -145,6 +146,14 @@ function hostRequestRejection(ctx, gateCtx, req, peer) {
   return 503
 }
 
+function replyError(send, error, fallback = 'invalid_settings') {
+  if (error?.code && ['EACCES', 'EROFS', 'ENOSPC', 'EPERM'].includes(error.code)) {
+    return send(500, { error: 'settings_not_saved' })
+  }
+  const code = Object.hasOwn(accountErrors, error?.message) ? error.message : fallback
+  return send(accountErrors[code], { error: code })
+}
+
 export function registerWeb(ctx, accounts) {
   let gateCtx
   const gateScope = typeof ctx.inject === 'function'
@@ -208,72 +217,82 @@ export function registerWeb(ctx, accounts) {
       if (req.method === 'GET' && target === path + '/account-options') return send(200, await accounts.options())
       const assistant = /^\/api\/dsh-channel-octo\/assistants\/(legacy|[a-f0-9-]{36})$/.exec(target)
       const instructions = /^\/api\/dsh-channel-octo\/assistants\/(legacy|[a-f0-9-]{36})\/instructions(?:\/(AGENTS\.md|SOUL\.md))?$/.exec(target)
-      const trustedEditor = req.headers['x-dsh-octo-client'] === '1' && !['cross-site', 'same-site'].includes(req.headers['sec-fetch-site'])
-      if (req.method === 'GET' && target === path + '/eco/cli-status') {
-        if (!trustedEditor) return send(403, { error: 'forbidden' })
-        const result = typeof accounts.ecoCliStatus === 'function' ? await accounts.ecoCliStatus() : detectOctoCli()
-        return send(200, redactSecrets(result))
-      }
-      if (req.method === 'GET' && target === path + '/config/export') {
-        if (!trustedEditor) return send(403, { error: 'forbidden' })
-        if (typeof accounts.exportConfig !== 'function') return send(503, { error: 'accounts_unavailable' })
-        return send(200, redactSecrets(await accounts.exportConfig()))
-      }
       const accountInstructions = /^\/api\/dsh-channel-octo\/accounts\/(legacy|[a-f0-9-]{36})\/instructions(?:\/(AGENTS\.md|SOUL\.md))?$/.exec(target)
-      const reviewsGet = /^\/api\/dsh-channel-octo\/accounts\/(legacy|[a-f0-9-]{36})\/reviews$/.exec(target)
-      const telemetryGet = /^\/api\/dsh-channel-octo\/accounts\/(legacy|[a-f0-9-]{36})\/telemetry$/.exec(target)
       const overridesRoute = /^\/api\/dsh-channel-octo\/accounts\/(legacy|[a-f0-9-]{36})\/overrides$/.exec(target)
       const proactiveRoutesRoute = /^\/api\/dsh-channel-octo\/accounts\/(legacy|[a-f0-9-]{36})\/proactive-routes$/.exec(target)
-      if (req.method === 'GET' && telemetryGet) {
-        if (!trustedEditor) return send(403, { error: 'forbidden' })
-        if (typeof accounts.telemetry !== 'function') return send(503, { error: 'telemetry_unavailable' })
-        try { return send(200, redactSecrets(await accounts.telemetry(telemetryGet[1]))) }
-        catch (error) {
-          const code = Object.hasOwn(accountErrors, error?.message) ? error.message : 'telemetry_unavailable'
-          return send(accountErrors[code], { error: code })
-        }
-      }
-      if (req.method === 'GET' && overridesRoute) {
-        if (!trustedEditor) return send(403, { error: 'forbidden' })
-        if (typeof accounts.listOverrides !== 'function') return send(503, { error: 'accounts_unavailable' })
-        try { return send(200, redactSecrets(await accounts.listOverrides(overridesRoute[1]))) }
-        catch (error) {
-          const code = Object.hasOwn(accountErrors, error?.message) ? error.message : 'accounts_unavailable'
-          return send(accountErrors[code], { error: code })
-        }
-      }
-      if (req.method === 'GET' && proactiveRoutesRoute) {
-        if (!trustedEditor) return send(403, { error: 'forbidden' })
-        if (typeof accounts.listProactiveRoutes !== 'function') return send(503, { error: 'accounts_unavailable' })
-        try { return send(200, redactSecrets(await accounts.listProactiveRoutes(proactiveRoutesRoute[1]))) }
-        catch (error) {
-          const code = Object.hasOwn(accountErrors, error?.message) ? error.message : 'accounts_unavailable'
-          return send(accountErrors[code], { error: code })
-        }
-      }
-      if (req.method === 'GET' && accountInstructions && !accountInstructions[2]) {
-        if (!trustedEditor) return send(403, { error: 'forbidden' })
-        try { return send(200, accounts.accountWorkspaceInstructions(accountInstructions[1])) }
-        catch (error) {
-          const code = Object.hasOwn(accountErrors, error?.message) ? error.message : 'instruction_unavailable'
-          return send(accountErrors[code], { error: code })
-        }
-      }
-      if (req.method === 'GET' && reviewsGet) {
-        if (!trustedEditor) return send(403, { error: 'forbidden' })
-        if (typeof accounts.listReviews !== 'function') return send(503, { error: 'reviews_unavailable' })
-        try { return send(200, redactSecrets(await accounts.listReviews(reviewsGet[1]))) }
-        catch (error) {
-          const code = Object.hasOwn(accountErrors, error?.message) ? error.message : 'reviews_unavailable'
-          return send(accountErrors[code], { error: code })
-        }
-      }
-      if (req.method === 'GET' && instructions && !instructions[2]) {
-        if (!trustedEditor) return send(403, { error: 'forbidden' })
-        try { return send(200, accounts.workspaceInstructions(instructions[1])) }
-        catch (error) {
-          const code = Object.hasOwn(accountErrors, error?.message) ? error.message : 'instruction_unavailable'
-          return send(accountErrors[code], { error: code })
+      const trustedEditor = req.headers['x-dsh-octo-client'] === '1' && !['cross-site', 'same-site'].includes(req.headers['sec-fetch-site'])
+      if (req.method === 'GET') {
+        const guardedGets = [
+          {
+            match: target === path + '/eco/cli-status',
+            run: () => accounts.ecoCliStatus
+              ? accounts.ecoCliStatus({ refresh: new URL(req.url ?? '/', 'http://localhost').searchParams.get('refresh') === '1' })
+              : detectOctoCli(),
+            fallback: 'eco_unavailable',
+          },
+          {
+            match: target === path + '/eco/check-update',
+            run: () => typeof accounts.checkEcoCliUpdate === 'function'
+              ? accounts.checkEcoCliUpdate()
+              : checkOctoCliUpdate({ currentVersion: detectOctoCli().version ?? null }),
+            fallback: 'eco_unavailable',
+          },
+          {
+            match: target === path + '/config/export',
+            check: () => typeof accounts.exportConfig === 'function' || 'accounts_unavailable',
+            run: () => accounts.exportConfig(),
+            fallback: 'accounts_unavailable',
+          },
+          {
+            match: /^\/api\/dsh-channel-octo\/accounts\/(legacy|[a-f0-9-]{36})\/telemetry$/.exec(target),
+            check: () => typeof accounts.telemetry === 'function' || 'telemetry_unavailable',
+            run: m => accounts.telemetry(m[1]),
+            fallback: 'telemetry_unavailable',
+          },
+          {
+            match: overridesRoute,
+            check: () => typeof accounts.listOverrides === 'function' || 'accounts_unavailable',
+            run: m => accounts.listOverrides(m[1]),
+            fallback: 'accounts_unavailable',
+          },
+          {
+            match: proactiveRoutesRoute,
+            check: () => typeof accounts.listProactiveRoutes === 'function' || 'accounts_unavailable',
+            run: m => accounts.listProactiveRoutes(m[1]),
+            fallback: 'accounts_unavailable',
+          },
+          {
+            match: accountInstructions && !accountInstructions[2] ? accountInstructions : null,
+            run: m => accounts.accountWorkspaceInstructions(m[1]),
+            fallback: 'instruction_unavailable',
+            redact: false,
+          },
+          {
+            match: /^\/api\/dsh-channel-octo\/accounts\/(legacy|[a-f0-9-]{36})\/reviews$/.exec(target),
+            check: () => typeof accounts.listReviews === 'function' || 'reviews_unavailable',
+            run: m => accounts.listReviews(m[1]),
+            fallback: 'reviews_unavailable',
+          },
+          {
+            match: instructions && !instructions[2] ? instructions : null,
+            run: m => accounts.workspaceInstructions(m[1]),
+            fallback: 'instruction_unavailable',
+            redact: false,
+          },
+        ]
+        for (const route of guardedGets) {
+          if (!route.match) continue
+          if (!trustedEditor) return send(403, { error: 'forbidden' })
+          if (route.check) {
+            const ok = route.check()
+            if (ok !== true) return send(503, { error: ok })
+          }
+          try {
+            const result = await route.run(route.match)
+            return send(200, route.redact === false ? result : redactSecrets(result))
+          } catch (error) {
+            return replyError(send, error, route.fallback)
+          }
         }
       }
       if (req.method === 'GET' && assistant) {
@@ -316,7 +335,8 @@ export function registerWeb(ctx, accounts) {
         }
         if (req.method === 'POST' && target === path + '/eco/apply-workspace') {
           if (typeof accounts.applyEcoToAccountWorkspace !== 'function') return send(503, { error: 'eco_unavailable' })
-          return send(200, redactSecrets(await accounts.applyEcoToAccountWorkspace(input?.accountId)))
+          const targetIds = Array.isArray(input?.accountIds) ? input.accountIds : input?.accountId
+          return send(200, redactSecrets(await accounts.applyEcoToAccountWorkspace(targetIds)))
         }
         if (req.method === 'POST' && target === path + '/eco/skill-snippet') {
           const kind = input?.kind === 'agents' ? 'agents' : 'skill'
@@ -397,9 +417,7 @@ export function registerWeb(ctx, accounts) {
         }
         return send(404, { error: 'not_found' })
       } catch (error) {
-        if (error?.code && ['EACCES', 'EROFS', 'ENOSPC', 'EPERM'].includes(error.code)) return send(500, { error: 'settings_not_saved' })
-        const code = Object.hasOwn(accountErrors, error?.message) ? error.message : 'invalid_settings'
-        return send(accountErrors[code], { error: code })
+        return replyError(send, error, 'invalid_settings')
       }
     } catch { return send(500, { error: 'channel_status_unavailable' }) }
   } })

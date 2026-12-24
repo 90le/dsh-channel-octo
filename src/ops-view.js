@@ -1,22 +1,28 @@
 import { createDoctorView } from './doctor-view.js'
 import { createReviewView } from './review-view.js'
-import { HEADERS, JSON_HEADERS, Notice, makeTr } from './ui-kit.js'
+import { HEADERS, JSON_HEADERS, Notice, StatCard, makeTr } from './ui-kit.js'
 
 const dict = {
-  title: ['运行态势与运维中心', 'Operations & telemetry'],
-  telemetry: ['实时运行指标（最近 24h）', 'Live telemetry (last 24h)'],
-  refresh: ['刷新指标', 'Refresh'], turns: ['总回合', 'Turns'], active: ['执行中', 'Active'],
-  ttft: ['平均 / P95 首字', 'Avg / P95 TTFT'], waf: ['WAF 降级', 'WAF fallbacks'],
-  rate429: ['429 限流', '429 limits'], reconnects: ['WS 重连', 'WS reconnects'],
-  trunc: ['上下文裁剪', 'Trims'], compactions: ['会话压缩', 'Compactions'],
+  title: ['运行态势与运维中心', 'Health & operations'],
+  telemetry: ['最近 24 小时运行概览', 'Last 24h overview'],
+  refresh: ['刷新指标', 'Refresh'],
+  turns: ['累计对话回合', 'Total turns'],
+  active: ['正在处理', 'Active now'],
+  ttft: ['平均 / P95 响应速度', 'Avg / P95 TTFT'],
+  waf: ['卡片自动降级', 'Card fallbacks'],
+  rate429: ['限流次数', 'Rate limits'],
+  reconnects: ['连接重连次数', 'WS reconnects'],
+  trunc: ['上下文自动精简', 'Context trims'],
+  compactions: ['对话压缩次数', 'Compactions'],
   backupTitle: ['备份与安全升级', 'Backup & safe upgrade'],
-  exportBtn: ['导出脱敏配置 JSON', 'Export redacted config'],
-  upgradeBtn: ['升级前检查 + 原子备份', 'Upgrade check + backup'],
-  exported: ['脱敏配置已在下方生成（已尝试复制）。', 'Redacted config generated below.'],
-  upgradeIdle: ['所有账号当前空闲，可安全升级。', 'All accounts idle; safe to upgrade.'],
-  upgradeBusy: ['仍有进行中或待发送任务，请稍后再升级。', 'Active tasks detected; wait before upgrading.'],
+  backupHint: ['升级插件前可一键检查是否空闲，并自动创建本地数据库备份。导出的配置已自动隐藏令牌。', 'Check idleness and create a local backup before upgrading. Exported config never contains tokens.'],
+  exportBtn: ['导出脱敏配置', 'Export redacted config'],
+  upgradeBtn: ['升级前检查 + 备份', 'Check + backup'],
+  exported: ['脱敏配置已在下方生成（已尝试复制到剪贴板）。', 'Redacted config generated below.'],
+  upgradeIdle: ['所有账号当前空闲，可以安全升级。', 'All accounts idle; safe to upgrade.'],
+  upgradeBusy: ['仍有正在进行的任务，建议稍后再升级。', 'Active tasks detected; wait before upgrading.'],
   failed: ['操作未完成，请重试。', 'Request failed.'],
-  noAccount: ['请先添加一个 Bot 账号。', 'Add a bot account first.'],
+  noAccount: ['请先在「机器人与规则」中添加一个机器人。', 'Add a bot account first.'],
 }
 
 export function createOpsView(React, primitives) {
@@ -65,17 +71,22 @@ export function createOpsView(React, primitives) {
     }
 
     return h('section', { className: 'dsho-panel', 'aria-label': tr('title') },
-      !id ? h('p', { className: 'dsho-muted' }, tr('noAccount'))
+      !id ? h('div', { className: 'dsho-empty' }, h('p', { className: 'dsho-muted' }, tr('noAccount')))
         : h(React.Fragment, null,
           h('div', { className: 'dsho-card dsho-panel' },
             h('div', { className: 'dsho-head' }, h('h3', null, tr('telemetry')),
               h(Button, { type: 'button', variant: 'outline', size: 'sm', disabled: busy, onClick: load }, tr('refresh'))),
+            h('div', { className: 'dsho-kpi-grid' },
+              StatCard(React, { label: tr('turns'), value: String(m?.turnsTotal ?? 0) }),
+              StatCard(React, { label: tr('active'), value: String(m?.activeTurns ?? 0) }),
+              StatCard(React, { label: tr('ttft'), value: `${fmt(m?.avgTtftMs)} / ${fmt(m?.p95TtftMs)}` }),
+              StatCard(React, { label: tr('waf'), value: String(m?.wafBlockedCount ?? 0), tone: (m?.wafBlockedCount ?? 0) > 0 ? 'warn' : 'good' })),
             h('div', { className: 'dsho-counts' },
               ...[
-                ['turns', m?.turnsTotal ?? 0], ['active', m?.activeTurns ?? 0],
-                ['ttft', `${fmt(m?.avgTtftMs)} / ${fmt(m?.p95TtftMs)}`], ['waf', m?.wafBlockedCount ?? 0],
-                ['rate429', m?.rateLimited429Count ?? 0], ['reconnects', m?.wsReconnects ?? 0],
-                ['trunc', m?.contextTruncations ?? 0], ['compactions', m?.compactions ?? 0],
+                ['rate429', m?.rateLimited429Count ?? 0],
+                ['reconnects', m?.wsReconnects ?? 0],
+                ['trunc', m?.contextTruncations ?? 0],
+                ['compactions', m?.compactions ?? 0],
               ].map(([k, v]) => h('span', { key: k }, `${tr(k)}: ${v}`)))),
           h(DoctorView, { inline: true, accountId: id, accountLabel: account.label, lang, disabled,
             perform: () => request(`/accounts/${id}/doctor`, { method: 'POST', headers: JSON_HEADERS, body: '{}' }) }),
@@ -83,7 +94,7 @@ export function createOpsView(React, primitives) {
             load: () => request(`/accounts/${id}/reviews`, { headers: HEADERS }),
             dispose: (seq, action) => request(`/accounts/${id}/reviews/${seq}`, { method: 'POST', headers: JSON_HEADERS, body: JSON.stringify({ action }) }) })),
       h('div', { className: 'dsho-card dsho-panel' },
-        h('h3', null, tr('backupTitle')),
+        h('div', null, h('h3', null, tr('backupTitle')), h('p', { className: 'dsho-muted' }, tr('backupHint'))),
         h('div', { className: 'dsho-account-buttons' },
           h(Button, { type: 'button', variant: 'outline', size: 'sm', disabled: busy, onClick: doExport }, tr('exportBtn')),
           h(Button, { type: 'button', variant: 'outline', size: 'sm', disabled: busy, onClick: doUpgrade }, tr('upgradeBtn'))),

@@ -1,6 +1,6 @@
 # AGENTS.md — DSH Channel Octo
 
-> Single source of truth for AI coding agents and human developers working on `dsh-channel-octo` (`v1.5.0`).
+> Single source of truth for AI coding agents and human developers working on `dsh-channel-octo` (`v1.8.0`).
 
 ## Mission & Positioning
 
@@ -22,9 +22,9 @@
 | Worker engine | `src/worker.js` → `src/worker/{index,commands,delivery,inbound,execution,recovery}.js` | Queued/parallel turn execution (1–8), live commands, opt-in voice auto-transcribe, delivery, recovery, `CLOSE_DEADLINE_MS = 4000` |
 | Persistence | `src/store.js` → `src/store/{index,schema,jobs,conversations,recovery,proactive}.js`, `src/migrations.js` | SQLite WAL state (`synchronous=NORMAL`, LRU prepared statement cache), schema v1.0.0, idempotent migrations with atomic backup & rollback |
 | UX & safety | `src/im-controls.js`, `src/bot-commands.js`, `src/channel-overrides.js`, `src/context-budget.js`, `src/telemetry.js` | Safe slash commands (`/help`, `/status`, `/new`, `/stop`, `/compact`, `/rules`, `/tools`, `/model`), permission-clamped per-channel overrides, priority context budget & frozen turn snapshot, rolling 24h in-memory telemetry |
-| Progress & cards | `src/progress.js`, `src/progress-events.js`, `src/progress-timeline.js`, `src/display-card.js`, `src/registry-cards.js`, `src/octo-cards.js`, `src/questions.js`, `src/approval.js`, `src/deferred-forms.js` | Elastic WAF 403 fallback (`compact → display → typing`), tool labels, sanitized summaries, frame fingerprint dedup, interactive cards/forms/approvals |
+| Progress & cards | `src/progress.js`, `src/progress-events.js`, `src/progress-timeline.js`, `src/card-schema.js`, `src/display-card.js`, `src/registry-cards.js`, `src/octo-cards.js`, `src/eco-cards.js`, `src/handoff-summary.js`, `src/questions.js`, `src/approval.js`, `src/deferred-forms.js` | Elastic WAF 403 fallback (`compact → display → typing`), shared card schema leaf, eco-CLI result cards, `/new` handoff summaries, tool labels, frame dedup, interactive cards/forms/approvals |
 | Ecosystem & ops | `src/eco-cli.js`, `src/io-utils.js`, `src/proactive-push.js`, `src/doctor.js`, `src/review-queue.js` | One-click SHA-256 verified GitHub `octo-cli` installer & detector, pure-Node tar.gz & atomic IO helpers, proactive push bridge, doctor, review queue |
-| Web & UI | `src/web.js`, `src/ui-kit.js`, `src/client.js`, `src/account-view.js`, `src/account-editor.js`, `src/workspace-instructions-view.js`, `src/overrides-view.js`, `src/proactive-view.js`, `src/ops-view.js`, `src/webhook-view.js`, `src/webhook-chat-view.js`, `src/doctor-view.js`, `src/review-view.js`, `src/eco-view.js` | Authenticated `/api/dsh-channel-octo/*` routes + SSE `/events` + ETag/304, shared `ui-kit.js`, 4-tab plain-Chinese React-via-props UI |
+| Web & UI | `src/web.js`, `src/ui-kit.js`, `src/client.js`, `src/studio-view.js`, `src/account-view.js`, `src/account-editor.js`, `src/workspace-instructions-view.js`, `src/overrides-view.js`, `src/proactive-view.js`, `src/ops-view.js`, `src/webhook-view.js`, `src/webhook-chat-view.js`, `src/doctor-view.js`, `src/review-view.js`, `src/eco-view.js` | Authenticated `/api/dsh-channel-octo/*` declarative routes + SSE `/events` + ETag/304, shared `ui-kit.js` design system, sidebar `Octo 工作台` (`main` + `sidebar.panellist`) & 4-tab Settings fallback |
 
 ## Non-Negotiable Invariants
 

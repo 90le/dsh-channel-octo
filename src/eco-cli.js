@@ -311,6 +311,46 @@ export async function installOctoCli({
   return { ok: true, tag, installedVersion: version, ...status }
 }
 
+export function compareSemver(a, b) {
+  const parse = v => {
+    const clean = sanitizeVersion(String(v ?? ''))
+    if (!clean) return null
+    const core = clean.split('-')[0].split('+')[0]
+    const parts = core.split('.').map(n => Number.parseInt(n, 10))
+    return parts.length === 3 && parts.every(Number.isFinite) ? parts : null
+  }
+  const pa = parse(a)
+  const pb = parse(b)
+  if (!pa && !pb) return 0
+  if (!pa) return -1
+  if (!pb) return 1
+  for (let i = 0; i < 3; i++) {
+    if (pa[i] !== pb[i]) return pa[i] > pb[i] ? 1 : -1
+  }
+  return 0
+}
+
+export async function checkOctoCliUpdate({ currentVersion = null, fetchImpl = fetch, signal } = {}) {
+  const reqSignal = signal
+    ? AbortSignal.any([signal, AbortSignal.timeout(10_000)])
+    : AbortSignal.timeout(10_000)
+  const releaseBuf = await fetchBounded(fetchImpl, LATEST_RELEASE_API, {
+    accept: 'application/vnd.github+json',
+    maxBytes: 256 * 1024,
+    signal: reqSignal,
+  })
+  const release = JSON.parse(releaseBuf.toString('utf8'))
+  const latestVersion = sanitizeVersion(release?.tag_name)
+  const rawUrl = typeof release?.html_url === 'string' ? release.html_url : ''
+  const releaseUrl = rawUrl.startsWith(OCTO_CLI_REPO_URL) ? rawUrl : `${OCTO_CLI_REPO_URL}/releases`
+  return {
+    currentVersion: currentVersion ?? null,
+    latestVersion,
+    updateAvailable: Boolean(latestVersion && (!currentVersion || compareSemver(latestVersion, currentVersion) > 0)),
+    releaseUrl,
+  }
+}
+
 function selectDomains(includeDomains) {
   if (!Array.isArray(includeDomains) || !includeDomains.length) return OCTO_CLI_DOMAINS
   const wanted = new Set(includeDomains.map(d => String(d).toLowerCase()))

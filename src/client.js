@@ -9,6 +9,7 @@ window.__ModuleLoader__.load({
     const path = 'api/dsh-channel-octo'
     const words = {
       settings: ['Octo 渠道', 'Octo channel'], shortcut: ['Octo 频道', 'Octo conversations'],
+      studioNav: ['Octo 工作台', 'Octo Studio'], openStudio: ['打开 Octo 完整工作台', 'Open Octo Studio'],
       subtitle: ['管理 Octo 机器人、消息规则和会话。', 'Manage your Octo bot, message rules and conversations.'],
       account: ['Bot 与规则', 'Bots & rules'], rules: ['消息规则', 'Message rules'],
       proactive: ['主动推送', 'Proactive push'], ops: ['运维与体检', 'Ops & health'],
@@ -897,6 +898,76 @@ window.__ModuleLoader__.load({
           h(Button, { type: 'submit', disabled: busy || !data.canManage }, t('serverSave')),
           notice && h('p', { role: 'status' }, notice))
       }
+      const STUDIO_PANEL_ID = 'dsh-channel-octo'
+      let studioModule, studioUiVersion
+      function StudioPanelIcon({ size = 18 }) {
+        return h('svg', { width: size, height: size, viewBox: '0 0 16 16', fill: 'none', 'aria-hidden': true },
+          h('path', { d: 'M13.5 7.4c0 2.5-2.4 4.5-5.5 4.5-.5 0-1-.1-1.4-.2l-2.7 1 .4-2.1A4.3 4.3 0 0 1 2.5 7.4C2.5 4.9 5 3 8 3s5.5 1.9 5.5 4.4Z',
+            stroke: 'currentColor', strokeWidth: 1.3, strokeLinejoin: 'round' }),
+          h('path', { d: 'M5.4 7.5h.1m2.4 0H8m2.4 0h.1', stroke: 'currentColor', strokeWidth: 1.7, strokeLinecap: 'round' }))
+      }
+      function StudioPanelTrailing({ wide }) {
+        const data = useSyncExternalStore(subscribe, read)
+        const accounts = data.accounts ?? []
+        if (!accounts.length) return null
+        const reviewCount = accounts.reduce((sum, a) => sum + Number(a.metrics?.reviewCount ?? 0), 0)
+        const online = accounts.some(a => a.enabled && a.status === 'online')
+        if (reviewCount > 0) {
+          return h('span', {
+            'aria-hidden': true,
+            style: {
+              display: 'inline-grid', placeItems: 'center', minWidth: wide ? 18 : 8, height: wide ? 18 : 8,
+              padding: wide ? '0 5px' : 0, borderRadius: 999, fontSize: 10, fontWeight: 700,
+              background: 'var(--dsw-alias-text-warning,#a05a15)', color: '#fff',
+            },
+          }, wide ? String(reviewCount > 99 ? '99+' : reviewCount) : null)
+        }
+        if (online) {
+          return h('span', {
+            'aria-hidden': true,
+            style: { width: 7, height: 7, borderRadius: '50%', background: 'var(--dsw-alias-text-success,#27764f)', flex: 'none' },
+          })
+        }
+        return null
+      }
+      function StudioPage() {
+        const t = useT()
+        const data = useSyncExternalStore(subscribe, read)
+        const [View, setView] = useState(null)
+        const [failed, setFailed] = useState(false)
+        const load = () => {
+          const url = new URL(path + '/studio-view.js', document.baseURI)
+          if (data.accountUiVersion) url.searchParams.set('v', data.accountUiVersion)
+          if (studioUiVersion !== url.href) { studioUiVersion = url.href; studioModule = undefined }
+          studioModule ??= import(url.href).then(module => module.createStudioView(React, primitives, {
+            request: api,
+            label: (key, lang) => tFor(lang)(key),
+            status: (key, lang) => activeStatus({ status: key }, tFor(lang)),
+          }))
+          return studioModule
+        }
+        useEffect(() => {
+          let cancelled = false
+          setFailed(false)
+          load().then(view => { if (!cancelled) setView(() => view) })
+            .catch(() => { if (!cancelled) setFailed(true) })
+          return () => { cancelled = true }
+        }, [data.accountUiVersion])
+        const openChannels = () => {
+          ctx.get?.('layout')?.selectPanel?.(null)
+          requestAnimationFrame(() => { if (!showChannel()) for (const fn of shortcutListeners) fn() })
+        }
+        if (failed) return h('div', { style: { padding: 24 } }, h(ErrorNotice, { t, action: refresh, message: t('unavailable') }))
+        return View ? h(View, {
+          data,
+          lang: locale()?.startsWith?.('zh') ? 'zh' : 'en',
+          request: api,
+          publish: replaceSnapshot,
+          refresh,
+          openChannels,
+        }) : h('div', { style: { padding: 24 } }, hint(t('loading')))
+      }
+
       function Settings({ close }) {
         const t = useT()
         const data = useSyncExternalStore(subscribe, read)
@@ -905,6 +976,7 @@ window.__ModuleLoader__.load({
         const accounts = data.accounts ?? []
         const current = accounts.find(account => account.id === selected) ?? accounts[0]
         const sections = ['account', 'proactive', 'ops', 'cli']
+        const canOpenStudio = typeof ctx.get?.('layout')?.selectPanel === 'function'
         const panel = (key, content) => h('div', { id: 'dsho-panel-' + key, role: 'tabpanel',
           'aria-labelledby': 'dsho-tab-' + key, hidden: page !== key, key }, content)
         const botPicker = accounts.length > 1 && h('div', { className: 'dsho-field' },
@@ -913,10 +985,15 @@ window.__ModuleLoader__.load({
             ...accounts.map(account => h('option', { key: account.id, value: account.id }, account.label))))
         return h('div', { className: 'dsho-root', 'data-octo-settings': true },
           h('header', { className: 'dsho-head' }, h('div', null, h('h2', null, t('settings')), hint(t('subtitle'))),
-            h(Button, { type: 'button', size: 'sm', variant: 'outline', onClick: () => {
-              close?.()
-              requestAnimationFrame(() => { if (!showChannel()) for (const fn of shortcutListeners) fn() })
-            } }, t('openChannel'))),
+            h('div', { className: 'dsho-account-buttons' },
+              canOpenStudio && h(Button, { type: 'button', size: 'sm', variant: 'primary', onClick: () => {
+                close?.()
+                ctx.get?.('layout')?.selectPanel?.(STUDIO_PANEL_ID)
+              } }, t('openStudio')),
+              h(Button, { type: 'button', size: 'sm', variant: 'outline', onClick: () => {
+                close?.()
+                requestAnimationFrame(() => { if (!showChannel()) for (const fn of shortcutListeners) fn() })
+              } }, t('openChannel')))),
           h(SegmentedTabs, { className: 'dsho-nav', label: t('nav'), value: page, onChange: setPage,
             items: sections.map(key => ({ value: key, label: t(key), id: 'dsho-tab-' + key, panelId: 'dsho-panel-' + key })) }),
           data.error && h(ErrorNotice, { t, action: refresh, message: t(data.error) || t('unavailable') }),
@@ -962,6 +1039,16 @@ window.__ModuleLoader__.load({
               : h(ChannelList, { close: () => dialog.current.close() })))
       }
 
+      ctx.slots.inject('main', () => ctx.slots.register({
+        name: 'main', key: STUDIO_PANEL_ID,
+      }, StudioPage))
+      ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
+        name: 'sidebar.panellist', id: STUDIO_PANEL_ID, order: 35,
+        label: () => tFor(locale())('studioNav'),
+      }, StudioPanelIcon))
+      ctx.slots.inject('sidebar.panellist.trailing', () => ctx.slots.register({
+        name: 'sidebar.panellist.trailing', id: STUDIO_PANEL_ID, order: 0,
+      }, StudioPanelTrailing))
       ctx.slots.inject('settings.section', () => ctx.slots.register({
         name: 'settings.section', id: 'dsh-channel-octo', order: 41, label: () => tFor(locale())('settings'),
       }, Settings))

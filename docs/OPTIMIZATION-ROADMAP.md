@@ -10,6 +10,9 @@
 - `v1.0.x`：DAG 零循环依赖架构、WAF 403 弹性降级、上下文预算与冻结快照、8 个安全斜杠命令、频道差异化覆写、主动推送桥接、Doctor 只读体检、待核对队列、DSH `0.3.x` 双代鉴权。
 - `v1.4.0`：彻底移除多余的 `octo-text` Agent 预设，直接复用 DSH 原生默认预设；兼容 DSH `0.3.x` 对象型 `plan-review` / `approval` 提问协议、原生 `/compact`、宿主 STT 回退、`AccountTelemetry` 内存遥测、4 Tab 单层 Web UI。
 - `v1.5.0`–`v1.5.1`：官方 GitHub 一键安装并校验 `octo-cli`（修复 `octo-cli version` JSON 探测与 Windows PATH 注入）、SQLite `WAL + NORMAL + LRU 语句缓存`（全量 `2,068` 项测试耗时从 `38.2s` 降至 **`16.9s`**）、SSE `/events` 实时推送 + `ETag/304`、`ui-kit.js` / `io-utils.js` 公共层、频道场景模板。
+- `v1.6.0`：**全新独立 Octo 工作台（`studio-view.js`）+ 左侧栏原生入口**（注册 DSH `0.3.x` `sidebar.panellist` / `sidebar.panellist.trailing` / `main` 插槽，兼容 `0.2.x` 设置入口与底栏快捷按钮）；小白友好 3 步上手清单、KPI 卡片、可视化单选规则卡片（零黑话）；`ui-kit.js` 共享设计系统重构 `eco-view` / `ops-view` / `overrides-view` / `proactive-view`；`ecoCliStatus()` 60s 内存缓存 + GitHub 新版检测（`GET /eco/check-update`）+ 多工作区批量同步 `AGENTS.md`；Doctor 新增第 8 项 `eco_cli` 只读体检。
+- `v1.7.0`：**模块化瘦身与基准门禁**（抽离纯叶子 `src/card-schema.js` 供 `octo-cards.js` 与 `display-card.js` 共享；重构 `src/web.js` 声明式 `guardedGets` 路由表与统一 `replyError`；新增 `scripts/bench.mjs` / `npm run bench` 性能基准脚本）。
+- `v1.8.0`：**自动化与富媒体闭环**（新增纯叶子 `src/eco-cards.js` 将 `octo-cli` JSON 结果自动转换为脱敏 DISPLAY 卡片；新增 `src/handoff-summary.js` 支持 `/new` 前可选交接摘要且严格脱敏；`src/outbound-text.js` 新增 `composeRichMediaPlan` 智能图文混排决策）。
 
 ---
 

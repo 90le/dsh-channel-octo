@@ -14,17 +14,14 @@ import { validUid } from './config.js'
 import { decimalId } from './octo-primitives.js'
 import { ruleScope } from './rules.js'
 import { apiErrorCode, OctoError } from './api-errors.js'
+import { CARD_VERSION as version, utf8Bytes as bytes, isPlainRecord as record } from './card-schema.js'
 
-const version = '1.5'
 const maxPayloadBytes = 24 * 1024
 const maxContentBytes = 8 * 1024
 const maxObjects = 200
 const maxBlockDepth = 6
-const bytes = value => Buffer.byteLength(value, 'utf8')
 const fail = code => { throw new OctoError(code) }
 const invalid = () => fail('invalid_display_card')
-const record = value => value !== null && typeof value === 'object'
-  && [Object.prototype, null].includes(Object.getPrototypeOf(value))
 const shape = (value, keys) => record(value) && Reflect.ownKeys(value).every(key =>
   typeof key === 'string' && keys.includes(key) && Object.hasOwn(Object.getOwnPropertyDescriptor(value, key), 'value'))
 // Hoisted and self-contained: ChannelApi also imports this schema through the

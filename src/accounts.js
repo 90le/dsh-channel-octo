@@ -28,7 +28,7 @@ import {
   backupSqliteAtomic,
 } from './review-queue.js'
 import { ProactivePushBridge, validateRoute } from './proactive-push.js'
-import { detectOctoCli, generateEcoAgentsSnippet, generateEcoSkillSnippet, installOctoCli, applyEcoToWorkspace, ensureBinInPath } from './eco-cli.js'
+import { detectOctoCli, generateEcoAgentsSnippet, generateEcoSkillSnippet, installOctoCli, applyEcoToWorkspace, ensureBinInPath, checkOctoCliUpdate } from './eco-cli.js'
 import { validateChannelOverride } from './channel-overrides.js'
 import { AccountTelemetry } from './telemetry.js'
 
@@ -106,6 +106,7 @@ function savedRecords(path, endpoint) {
 
 export class Accounts {
   #webhookChat = createWebhookChat()
+  #ecoStatusCache = null
 
   constructor(ctx, deployment, { fetchImpl = fetch, env = process.env } = {}) {
     Object.assign(this, { ctx, deployment, fetchImpl, env })
@@ -1080,6 +1081,7 @@ export class Accounts {
       cards,
       db: runtime?.store?.db,
       dshModel,
+      ecoCli: this.ecoCliStatus(),
     })
   }
 
@@ -1248,17 +1250,44 @@ export class Accounts {
   }
 
   ecoCliStatus(options = {}) {
-    return detectOctoCli({ ...(this.ecoBinDir ? { binDir: this.ecoBinDir } : {}), ...options })
+    const cacheable = !options.exec && !options.binDir
+    if (cacheable && !options.refresh && this.#ecoStatusCache && Date.now() < this.#ecoStatusCache.expiresAt) {
+      return this.#ecoStatusCache.value
+    }
+    const status = detectOctoCli({ ...(this.ecoBinDir ? { binDir: this.ecoBinDir } : {}), ...options })
+    if (cacheable) {
+      this.#ecoStatusCache = { value: status, expiresAt: Date.now() + 60_000 }
+    }
+    return status
   }
 
   async installEcoCli(signal) {
     if (!this.ecoBinDir) fail('eco_unavailable')
-    return installOctoCli({ binDir: this.ecoBinDir, fetchImpl: this.fetchImpl, signal })
+    this.#ecoStatusCache = null
+    const result = await installOctoCli({ binDir: this.ecoBinDir, fetchImpl: this.fetchImpl, signal })
+    const { ok: _ok, tag: _tag, installedVersion: _iv, ...status } = result
+    this.#ecoStatusCache = { value: status, expiresAt: Date.now() + 60_000 }
+    return result
   }
 
-  applyEcoToAccountWorkspace(accountId) {
-    const record = this.record(accountId)
+  async checkEcoCliUpdate(signal) {
     const status = this.ecoCliStatus()
+    return checkOctoCliUpdate({ currentVersion: status.version ?? null, fetchImpl: this.fetchImpl, signal })
+  }
+
+  applyEcoToAccountWorkspace(accountIdOrIds) {
+    const status = this.ecoCliStatus()
+    if (Array.isArray(accountIdOrIds)) {
+      const ids = [...new Set(accountIdOrIds.filter(id => typeof id === 'string' && id.trim()))]
+      if (!ids.length) fail('invalid_account')
+      const results = ids.map(aid => {
+        const record = this.record(aid)
+        const out = applyEcoToWorkspace(record.cwd, status)
+        return { accountId: record.id, cwd: out.cwd, file: out.file, updated: true }
+      })
+      return { ok: true, results }
+    }
+    const record = this.record(accountIdOrIds)
     return applyEcoToWorkspace(record.cwd, status)
   }
 

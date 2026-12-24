@@ -173,6 +173,21 @@ function checkDshModel(dshModel) {
   return check('dsh_model', 'DSH model readiness', 'green', `DSH model ready (${label}).`)
 }
 
+function checkEcoCli(ecoCli) {
+  if (ecoCli?.available === true) {
+    const version = ecoCli.version ? `v${ecoCli.version}` : 'detected'
+    const source = ecoCli.managed ? 'managed' : 'system PATH'
+    return check('eco_cli', 'Octo CLI ecosystem', 'green', `Octo CLI ready (${version}, ${source}).`)
+  }
+  return check(
+    'eco_cli',
+    'Octo CLI ecosystem',
+    'yellow',
+    'Octo CLI is not installed (optional; IM chat works without it).',
+    'Open Octo Studio -> Ecosystem to install octo-cli from GitHub in one click.',
+  )
+}
+
 /**
  * Strictly read-only diagnostic engine.
  * Never sends test messages, never writes state, and never returns secrets.
@@ -188,6 +203,7 @@ export function runDoctor(options = {}) {
     checkWorkspace(config, options),
     checkDshModel(options.dshModel),
   ]
+  if (options.ecoCli !== undefined) checks.push(checkEcoCli(options.ecoCli))
 
   const summary = { green: 0, yellow: 0, red: 0, total: checks.length }
   for (const item of checks) summary[item.status]++
