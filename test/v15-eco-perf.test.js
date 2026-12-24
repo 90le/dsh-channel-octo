@@ -84,6 +84,27 @@ test('installOctoCli downloads official asset, verifies SHA-256, and detects man
   assert.equal(res.version, '0.19.5')
   assert.equal(readFileSync(join(root, binName), 'utf8'), 'BINARY-DATA')
   assert.equal(detectOctoCli({ binDir: root, exec: () => '0.19.5' }).managed, true)
+
+  // Real official `octo-cli version` multi-line JSON output parses correctly.
+  const jsonProbe = detectOctoCli({
+    binDir: root,
+    exec: (_cmd, args) => {
+      if (args[0] === 'version') {
+        return JSON.stringify({ data: { version: '0.19.5', build_date: '2026-10-29T02:27:40Z' }, ok: true }, null, 2)
+      }
+      throw Object.assign(new Error('unexpected flag'), { status: 2 })
+    },
+  })
+  assert.equal(jsonProbe.available, true)
+  assert.equal(jsonProbe.managed, true)
+  assert.equal(jsonProbe.version, '0.19.5')
+
+  // Fails closed if post-install verification fails.
+  await assert.rejects(() => installOctoCli({
+    binDir: root,
+    fetchImpl: makeFetch(validHash),
+    exec: () => { throw new Error('broken binary') },
+  }), /install_verification_failed/)
 })
 
 test('applyEcoToWorkspace idempotently appends and updates AGENTS.md without clobbering user text', t => {

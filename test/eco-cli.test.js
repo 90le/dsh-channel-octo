@@ -22,7 +22,7 @@ test('detectOctoCli reports available version cleanly without leaking extra outp
       return 'octo-cli 1.4.2-beta.1\nTOKEN=bf_super_secret_should_never_leak\n'
     },
   })
-  assert.deepEqual(calledArgs, { cmd: 'octo-cli', args: ['--version'] })
+  assert.deepEqual(calledArgs, { cmd: 'octo-cli', args: ['version'] })
   assert.equal(result.available, true)
   assert.equal(result.version, '1.4.2-beta.1')
   assert.equal(result.checkedAt, '2026-12-24T00:00:00.000Z')

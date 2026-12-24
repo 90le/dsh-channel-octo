@@ -84,9 +84,34 @@ export const OCTO_CLI_DOMAINS = Object.freeze([
 
 const ALLOWED_COMMANDS = new Set(['octo-cli', 'octo'])
 const VERSION_RE = /(?:^|[^\d])(\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]{1,32})?)(?=$|[^\w.])/
-const DEFAULT_TIMEOUT_MS = 3000
+const DEFAULT_TIMEOUT_MS = 8000
 
 const binaryNameFor = (platform = process.platform) => (platform === 'win32' ? 'octo-cli.exe' : 'octo-cli')
+
+export function ensureBinInPath(binDir) {
+  if (typeof binDir !== 'string' || !binDir || !existsSync(binDir)) return false
+  const sep = process.platform === 'win32' ? ';' : ':'
+  const current = process.env.PATH ?? process.env.Path ?? ''
+  const parts = current.split(sep).filter(Boolean)
+  const match = process.platform === 'win32'
+    ? parts.some(p => p.toLowerCase() === binDir.toLowerCase())
+    : parts.includes(binDir)
+  if (match) return false
+  const updated = current ? `${binDir}${sep}${current}` : binDir
+  process.env.PATH = updated
+  if (process.platform === 'win32') process.env.Path = updated
+  return true
+}
+
+function probeBinary(exec, target, timeoutMs) {
+  try {
+    return exec(target, ['version'], { timeoutMs })
+  } catch (error) {
+    const code = error && typeof error === 'object' ? error.code : undefined
+    if (code === 'ENOENT' || code === 'ETIMEDOUT') throw error
+    return exec(target, ['--version'], { timeoutMs })
+  }
+}
 
 function probeEnv() {
   const pathVal = process.env.PATH ?? process.env.Path ?? ''
@@ -114,7 +139,18 @@ function defaultExec(command, args, { timeoutMs }) {
 
 function sanitizeVersion(raw) {
   if (typeof raw !== 'string') return null
-  const match = raw.split(/\r?\n/, 1)[0].slice(0, 128).match(VERSION_RE)
+  const trimmed = raw.trim()
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmed)
+      const jsonVer = parsed?.data?.version ?? parsed?.version
+      if (typeof jsonVer === 'string') {
+        const m = jsonVer.match(VERSION_RE)
+        if (m) return m[1]
+      }
+    } catch {}
+  }
+  const match = trimmed.slice(0, 1024).match(VERSION_RE)
   return match ? match[1] : null
 }
 
@@ -152,7 +188,7 @@ async function fetchBounded(fetchImpl, url, { accept, maxBytes, signal }) {
 export function detectOctoCli(options = {}) {
   const command = sanitizeCommand(options.command ?? 'octo-cli')
   const timeoutMs = Number.isInteger(options.timeoutMs) && options.timeoutMs > 0
-    ? Math.min(options.timeoutMs, 10_000) : DEFAULT_TIMEOUT_MS
+    ? Math.min(options.timeoutMs, 15_000) : DEFAULT_TIMEOUT_MS
   const exec = typeof options.exec === 'function' ? options.exec : defaultExec
   const checkedAt = options.now ? new Date(options.now).toISOString() : new Date().toISOString()
   const platform = options.platform ?? process.platform
@@ -162,7 +198,7 @@ export function detectOctoCli(options = {}) {
     const managedPath = join(options.binDir, binaryNameFor(platform))
     if (existsSync(managedPath)) {
       try {
-        const output = exec(managedPath, ['--version'], { timeoutMs })
+        const output = probeBinary(exec, managedPath, timeoutMs)
         return {
           available: true,
           managed: true,
@@ -180,7 +216,7 @@ export function detectOctoCli(options = {}) {
 
   // 2) Probe system PATH (zero credential env vars passed).
   try {
-    const output = exec(command, ['--version'], { timeoutMs })
+    const output = probeBinary(exec, command, timeoutMs)
     return {
       available: true,
       managed: false,
@@ -270,6 +306,8 @@ export async function installOctoCli({
   try { if (platform !== 'win32') chmodSync(dest, 0o755) } catch {}
 
   const status = detectOctoCli({ binDir, platform, ...(exec ? { exec } : {}) })
+  if (!status.available) throw new Error('install_verification_failed')
+  ensureBinInPath(binDir)
   return { ok: true, tag, installedVersion: version, ...status }
 }
 

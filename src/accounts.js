@@ -28,7 +28,7 @@ import {
   backupSqliteAtomic,
 } from './review-queue.js'
 import { ProactivePushBridge, validateRoute } from './proactive-push.js'
-import { detectOctoCli, generateEcoAgentsSnippet, generateEcoSkillSnippet, installOctoCli, applyEcoToWorkspace } from './eco-cli.js'
+import { detectOctoCli, generateEcoAgentsSnippet, generateEcoSkillSnippet, installOctoCli, applyEcoToWorkspace, ensureBinInPath } from './eco-cli.js'
 import { validateChannelOverride } from './channel-overrides.js'
 import { AccountTelemetry } from './telemetry.js'
 
@@ -151,6 +151,7 @@ export class Accounts {
       this.baseRoot = privateStateDir(this.deployment, this.env)
       if (!isAbsolute(this.baseRoot)) fail('accounts_unavailable')
       privateDir(this.baseRoot)
+      ensureBinInPath(this.ecoBinDir)
       this.serverFile = join(this.baseRoot, 'server.json')
       const configured = apiEndpoint(this.deployment.apiBase ?? OFFICIAL_OCTO_API)
       let preferred = configured
