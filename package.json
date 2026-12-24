@@ -18,12 +18,11 @@
   },
   "files": [
     "src",
+    "docs",
     "cordis.patch.yml",
     "README.md",
-    "PLAN.md",
-    "ASSISTANT-CONFIG.md",
-    "OCTO-COVERAGE.md",
-    "IM-CONNECT-PARITY.md",
+    "README.en.md",
+    "AGENTS.md",
     "LICENSE-OCTO-APACHE-2.0",
     "THIRD-PARTY-NOTICES.md"
   ],
