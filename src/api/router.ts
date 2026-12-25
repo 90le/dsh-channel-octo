@@ -222,11 +222,13 @@ function replyError(res: HttpResponseLike, error: unknown, fallback: ApiErrorCod
     sendJson(res, 500, { error: 'settings_not_saved' })
     return
   }
+  const byCode = typeof errObj?.code === 'string' && Object.hasOwn(API_ERROR_STATUS, errObj.code)
+    ? (errObj.code as ApiErrorCode)
+    : undefined
   const candidate = error instanceof GatewayError
     ? error.code
-    : typeof errObj?.message === 'string'
-      ? errObj.message
-      : ''
+    : byCode
+      ?? (typeof errObj?.message === 'string' ? errObj.message : '')
   const code: ApiErrorCode = Object.hasOwn(API_ERROR_STATUS, candidate)
     ? (candidate as ApiErrorCode)
     : fallback
