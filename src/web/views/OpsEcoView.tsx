@@ -434,14 +434,14 @@ export function OpsEcoView({
                   <div className="dsho-v3-list-item-main">
                     <div className="dsho-v3-row">
                       <strong>#{item.seq}</strong>
-                      <Badge tone="warn">{item.issue}</Badge>
+                      <Badge tone="warn" className="dsho-v3-badge-wrap">{item.issue}</Badge>
                       <Pill>{t('reviewAttempts', { n: item.attempts })}</Pill>
                       <Pill tone={item.hasResultId ? 'warn' : 'neutral'}>
                         {item.hasResultId ? t('reviewHasResult') : t('reviewNoResult')}
                       </Pill>
                     </div>
                     <div className="dsho-v3-muted dsho-v3-mono">
-                      msg:{item.messageId} · ch:{item.channelId}
+                      {t('reviewMsgLabel')}: {item.messageId} · {t('reviewChLabel')}: {item.channelId}
                     </div>
                   </div>
                   {canManage && (

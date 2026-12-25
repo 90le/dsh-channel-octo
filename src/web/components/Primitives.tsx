@@ -44,14 +44,17 @@ export function Button({
 export function Badge({
   tone = 'neutral',
   dot = true,
+  className = '',
   children,
 }: {
   tone?: Tone
   dot?: boolean
+  className?: string
   children: ReactNode
 }) {
+  const classes = ['dsho-v3-badge', toneClass(tone), className].filter(Boolean).join(' ')
   return (
-    <span className={`dsho-v3-badge ${toneClass(tone)}`}>
+    <span className={classes}>
       {dot && <span className="dsho-v3-badge-dot" aria-hidden="true" />}
       {children}
     </span>

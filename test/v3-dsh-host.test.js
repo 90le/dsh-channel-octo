@@ -730,4 +730,75 @@ describe('ApprovalAdapter & QuestionBridge (no deferred forms)', () => {
     assert.deepEqual(res, { answers: [{ id: 'q1', selected: ['prod'] }] })
     assert.equal(sent.length, 1)
   })
+
+  it('recovers from SessionAlreadyExistsError on create by resuming and calling onCreated', async () => {
+    const bus = createEventBus()
+    const scoped = {
+      get: (name) => (name === 'tools' ? { restrict: () => () => {}, guard: () => () => {} } : undefined),
+      on: bus.on,
+    }
+    const agent = {
+      id: 'sess-existing',
+      status: 'idle',
+      session: { id: 'sess-existing', seq: 1, header: { cwd: '/ws' } },
+      ctx: scoped,
+      inbox: makeFakeInbox(),
+      dispatch: { emit: bus.emit },
+      whenIdle: async () => {},
+      kick: () => {},
+      wakeDriver: () => {},
+      followup(msg) {
+        queueMicrotask(() => {
+          bus.emit('agent/inbox/inserted', { agent, message: msg })
+          bus.emit('agent/inbox/claimed', { agent, message: msg, turn: 1 })
+          bus.emit('session/event', agent.session, {
+            type: 'assistant/message',
+            data: { turn: 1, message: { content: [{ type: 'text', text: 'resumed ok' }] } },
+          })
+          bus.emit('session/event', agent.session, {
+            type: 'turn/end',
+            data: { turn: 1, reason: { kind: 'completed' } },
+          })
+        })
+      },
+    }
+
+    let resumed = 0
+    let createdCalled = 0
+    const ctx = {
+      get: () => undefined,
+      logger: () => ({ info() {}, warn() {}, error() {} }),
+      on: bus.on,
+      agents: {
+        get: () => undefined,
+        list: () => [],
+        create: async () => {
+          const err = new Error('session "sess-existing" already exists')
+          err.name = 'SessionAlreadyExistsError'
+          throw err
+        },
+        resume: async (opts) => {
+          resumed += 1
+          assert.equal(opts.resumeSessionId, 'sess-existing')
+          await opts.setup(scoped, agent)
+          return { agent, dispose: async () => {} }
+        },
+      },
+      agentDefaultModel: { currentSelection: () => ({ provider: 'deepseek', model: 'deepseek-chat' }) },
+      agentPresets: { defaultId: 'standard', mount: async () => {} },
+      sessions: { flush: async () => {} },
+    }
+
+    const host = new DshHost(ctx, '/ws', 5_000, { permission: 'text-only' })
+    const reply = await host.run(
+      { session_id: 'sess-existing', created: false },
+      'hello',
+      () => { createdCalled += 1 },
+      new AbortController().signal,
+      undefined,
+    )
+    assert.equal(reply, 'resumed ok')
+    assert.equal(resumed, 1)
+    assert.equal(createdCalled, 1)
+  })
 })

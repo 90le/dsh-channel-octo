@@ -284,6 +284,7 @@ export class TurnRunner {
     arg?: string
   } {
     if (meta.command) return { command: meta.command, arg: meta.commandArg }
+    const ownerUid = this.#getBotConfig().ownerUid ?? this.#ownerUid
     const parsed = parseSafeCommand(
       job.input,
       {
@@ -297,7 +298,7 @@ export class TurnRunner {
         actorApproved: true,
         hasAttachments: Boolean(meta.attachments?.length),
         channelType: job.channel_type,
-        isBotOwner: this.#ownerUid !== undefined ? job.sender === this.#ownerUid : true,
+        isBotOwner: ownerUid !== undefined ? job.sender === ownerUid : true,
         botUid: account.botUid,
       },
     )
@@ -670,7 +671,7 @@ export class TurnRunner {
       }
 
       // 6. Acquire session & mark job running.
-      const sessionRef = this.#store.session(convKey, account.idleMinutes, startMs, false)
+      let sessionRef = this.#store.session(convKey, account.idleMinutes, startMs, false)
       this.#store.markJobRunning(job.seq, sessionRef.session_id)
       this.#onConversationChanged?.(sessionRef.session_id, {
         channelType: job.channel_type,
@@ -689,101 +690,120 @@ export class TurnRunner {
       let activeToolLabel = ''
       let markedTtft = false
 
-      const replyText = await this.#dsh.run(
-        { session_id: sessionRef.session_id, created: sessionRef.created === 1 },
-        promptText,
-        async () => {
-          this.#store.sessionCreated(convKey, sessionRef.session_id)
-        },
-        combinedSignal,
-        rulesDocs.length > 0 ? rulesDocs : undefined,
-        (stage) => {
-          if (!markedTtft && (stage === 'running' || stage === 'responding')) {
-            markedTtft = true
-            turnHandle.markTtft(this.#now())
-          }
-          if (stage === 'question') {
-            this.#telemetry.recordQuestionWait(this.#now())
-            void this.#updateProgressCard(route, progress, reasoningId, account, 'running', startMs, {
-              waiting: true,
-              calls: toolCalls,
-            }, combinedSignal)
-          } else if (stage === 'approval') {
-            this.#telemetry.recordApprovalWait(this.#now())
-            void this.#updateProgressCard(route, progress, reasoningId, account, 'running', startMs, {
-              approval: true,
-              calls: toolCalls,
-            }, combinedSignal)
-          }
-        },
-        effectiveConfig.timeoutMs ?? account.timeoutMs,
-        account.permission !== 'text-only',
-        {
-          channelId,
-          channelType: job.channel_type,
-          senderId: job.sender,
-          channelConfig: {
-            ...(effectiveConfig.provider && effectiveConfig.model
-              ? { provider: effectiveConfig.provider, model: effectiveConfig.model, reasoningEffort: effectiveConfig.reasoningEffort }
-              : {}),
-            ...(effectiveConfig.agentPreset ? { agentPreset: effectiveConfig.agentPreset } : {}),
-            ...(effectiveConfig.soul ? { soul: effectiveConfig.soul } : {}),
+      const runTurn = async (ref: typeof sessionRef): Promise<string> =>
+        this.#dsh.run(
+          { session_id: ref.session_id, created: ref.created === 1 },
+          promptText,
+          async () => {
+            this.#store.sessionCreated(convKey, ref.session_id)
           },
-          channelContext: recentResult.rows.length > 0 ? { messages: recentResult.rows } : undefined,
-          attachments: downloadedAttachments.map((item) => ({ bytes: item.bytes, name: item.name, mime: item.mime })),
-          onTurnSnapshot: (snapshot) => {
-            if (snapshot.budget.truncated.length > 0 || snapshot.budget.dropped.length > 0) {
-              this.#telemetry.recordContextTruncation(
-                snapshot.budget.truncated.length + snapshot.budget.dropped.length,
-                this.#now(),
+          combinedSignal,
+          rulesDocs.length > 0 ? rulesDocs : undefined,
+          (stage) => {
+            if (!markedTtft && (stage === 'running' || stage === 'responding')) {
+              markedTtft = true
+              turnHandle.markTtft(this.#now())
+            }
+            if (stage === 'question') {
+              this.#telemetry.recordQuestionWait(this.#now())
+              void this.#updateProgressCard(route, progress, reasoningId, account, 'running', startMs, {
+                waiting: true,
+                calls: toolCalls,
+              }, combinedSignal)
+            } else if (stage === 'approval') {
+              this.#telemetry.recordApprovalWait(this.#now())
+              void this.#updateProgressCard(route, progress, reasoningId, account, 'running', startMs, {
+                approval: true,
+                calls: toolCalls,
+              }, combinedSignal)
+            }
+          },
+          effectiveConfig.timeoutMs ?? account.timeoutMs,
+          account.permission !== 'text-only',
+          {
+            channelId,
+            channelType: job.channel_type,
+            senderId: job.sender,
+            channelConfig: {
+              ...(effectiveConfig.provider && effectiveConfig.model
+                ? { provider: effectiveConfig.provider, model: effectiveConfig.model, reasoningEffort: effectiveConfig.reasoningEffort }
+                : {}),
+              ...(effectiveConfig.agentPreset ? { agentPreset: effectiveConfig.agentPreset } : {}),
+              ...(effectiveConfig.soul ? { soul: effectiveConfig.soul } : {}),
+            },
+            channelContext: recentResult.rows.length > 0 ? { messages: recentResult.rows } : undefined,
+            attachments: downloadedAttachments.map((item) => ({ bytes: item.bytes, name: item.name, mime: item.mime })),
+            onTurnSnapshot: (snapshot) => {
+              if (snapshot.budget.truncated.length > 0 || snapshot.budget.dropped.length > 0) {
+                this.#telemetry.recordContextTruncation(
+                  snapshot.budget.truncated.length + snapshot.budget.dropped.length,
+                  this.#now(),
+                )
+              }
+            },
+            onDeliverables: (paths) => {
+              deliverables.push(...paths)
+            },
+            onTrace: (item) => {
+              if (item.kind === 'tool_start') {
+                toolCalls += 1
+                activeTools += 1
+                activeToolLabel = progressToolLabel(item.toolName)
+              } else {
+                activeTools = Math.max(0, activeTools - 1)
+              }
+              void this.#updateProgressCard(route, progress, reasoningId, account, 'running', startMs, {
+                activeTools,
+                activeToolLabel: activeTools > 0 ? activeToolLabel : undefined,
+                calls: toolCalls,
+              }, combinedSignal)
+            },
+            onQuestion: async (questions, qSignal) => {
+              const answer = await this.questions.ask(
+                questions.map((q) => ({
+                  id: q.id,
+                  question: q.question,
+                  ...(q.header ? { header: q.header } : {}),
+                  ...(q.detail ? { detail: q.detail } : {}),
+                  ...(q.multiSelect !== undefined ? { multiSelect: q.multiSelect } : {}),
+                  ...(q.options ? { options: q.options } : {}),
+                })),
+                {
+                  sender: job.sender,
+                  session_id: ref.session_id,
+                  channel_id: channelId,
+                  channel_type: job.channel_type,
+                },
+                qSignal,
               )
-            }
+              return {
+                answers: answer.answers.map((a) => ({
+                  id: a.id,
+                  selected: a.selected,
+                  ...(a.custom !== undefined ? { custom: a.custom } : {}),
+                })),
+              }
+            },
           },
-          onDeliverables: (paths) => {
-            deliverables.push(...paths)
-          },
-          onTrace: (item) => {
-            if (item.kind === 'tool_start') {
-              toolCalls += 1
-              activeTools += 1
-              activeToolLabel = progressToolLabel(item.toolName)
-            } else {
-              activeTools = Math.max(0, activeTools - 1)
-            }
-            void this.#updateProgressCard(route, progress, reasoningId, account, 'running', startMs, {
-              activeTools,
-              activeToolLabel: activeTools > 0 ? activeToolLabel : undefined,
-              calls: toolCalls,
-            }, combinedSignal)
-          },
-          onQuestion: async (questions, qSignal) => {
-            const answer = await this.questions.ask(
-              questions.map((q) => ({
-                id: q.id,
-                question: q.question,
-                ...(q.header ? { header: q.header } : {}),
-                ...(q.detail ? { detail: q.detail } : {}),
-                ...(q.multiSelect !== undefined ? { multiSelect: q.multiSelect } : {}),
-                ...(q.options ? { options: q.options } : {}),
-              })),
-              {
-                sender: job.sender,
-                session_id: sessionRef.session_id,
-                channel_id: channelId,
-                channel_type: job.channel_type,
-              },
-              qSignal,
-            )
-            return {
-              answers: answer.answers.map((a) => ({
-                id: a.id,
-                selected: a.selected,
-                ...(a.custom !== undefined ? { custom: a.custom } : {}),
-              })),
-            }
-          },
-        },
-      )
+        )
+
+      let replyText: string
+      try {
+        replyText = await runTurn(sessionRef)
+      } catch (err) {
+        if (err instanceof Error && err.message === 'session_missing') {
+          sessionRef = this.#store.session(convKey, 0, this.#now(), true)
+          this.#store.markJobRunning(job.seq, sessionRef.session_id)
+          this.#onConversationChanged?.(sessionRef.session_id, {
+            channelType: job.channel_type,
+            channelId,
+            state: 'running',
+          })
+          replyText = await runTurn(sessionRef)
+        } else {
+          throw err
+        }
+      }
 
       turnHandle.markTtft(this.#now())
       turnFsm.send('commit')

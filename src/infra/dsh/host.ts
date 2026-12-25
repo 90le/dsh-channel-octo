@@ -721,6 +721,7 @@ export class DshHost {
     let handle: { agent: unknown; dispose(): Promise<void> } | undefined
     let borrowed: LiveAgentLike | undefined
     let failure = 'session_open_failed'
+    let resumedExisting = false
     const cleanup: Array<() => unknown> = []
     const release = (): void => {
       for (const off of cleanup.splice(0).reverse()) {
@@ -743,8 +744,30 @@ export class DshHost {
               })
           agent = handle.agent as LiveAgentLike
         } catch (error) {
-          const err = error as { name?: string } | undefined
-          if (!session.created || err?.name !== 'SessionAlreadyOwnedError' || !(agent = find())) {
+          const err = error as { name?: string; message?: string } | undefined
+          const alreadyExists =
+            !session.created &&
+            (err?.name === 'SessionAlreadyExistsError' || /already exists/i.test(err?.message ?? ''))
+          if (alreadyExists) {
+            agent = find()
+            if (!agent) {
+              try {
+                handle = await ctx.agents.resume({
+                  resumeSessionId: session.session_id,
+                  setup,
+                  agentOptions,
+                  signal,
+                })
+                agent = handle.agent as LiveAgentLike
+              } catch (resumeError) {
+                const rErr = resumeError as { name?: string } | undefined
+                if (rErr?.name !== 'SessionAlreadyOwnedError' || !(agent = find())) {
+                  throw resumeError
+                }
+              }
+            }
+            resumedExisting = true
+          } else if (!session.created || err?.name !== 'SessionAlreadyOwnedError' || !(agent = find())) {
             throw error
           }
         }
@@ -780,7 +803,7 @@ export class DshHost {
         onStage('reused')
       }
 
-      if (!session.created) {
+      if (!session.created || resumedExisting) {
         failure = 'session_flush_failed'
         await ctx.sessions?.flush(agent.session)
         await onCreated()

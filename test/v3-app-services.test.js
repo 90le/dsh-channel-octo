@@ -1093,4 +1093,204 @@ describe('v3 app services integration', () => {
 
     registryDb.close()
   })
+
+  it('TurnRunner recovers from session_missing by rotating to a fresh session and retrying once', async () => {
+    const dir = makeTempDir()
+    const reg = new RegistryDb(join(dir, 'registry.sqlite'))
+    const vault = makeMemoryVault()
+    const { fetchImpl, calls } = makeFakeFetch()
+    const ctx = makeMockCtx(dir, { services: { credentials: vault } })
+    const registry = new AccountRegistryService({ registry: reg, ctx, credentials: vault, fetchImpl, defaultCwd: dir })
+    const entry = await registry.createAccount({
+      revision: registry.accountRevision(),
+      account: { label: 'Rotate Bot', token: 'bf_rotate_session_1234', cwd: dir },
+    })
+
+    const store = new RuntimeDb(join(dir, 'runtime.sqlite'), entry.account.botUid)
+    const api = new OctoClient({ apiBase: 'https://im.deepminer.com.cn/api', token: 'bf_rotate_session_1234', fetchImpl })
+    const channelApi = new ChannelApi({
+      request: (p, b, s, o) => api.requestRaw(p, b, s, o),
+      config: { botUid: entry.account.botUid, spaceId: entry.account.spaceId, botKind: 'user' },
+    })
+    const telemetry = new AccountTelemetry()
+
+    const seenSessions = []
+    const runner = new TurnRunner({
+      accountId: entry.account.id,
+      getAccount: () => entry.account,
+      getBotConfig: () => ({
+        botUid: entry.account.botUid,
+        spaceId: entry.account.spaceId,
+        botKind: 'user',
+        ownerUid: 'owner_1',
+        transport: 'websocket',
+        senderPolicy: 'octo',
+        channelPolicy: 'joined',
+        mentionPolicy: 'octo',
+        allowFiles: true,
+        dmCommands: 'safe',
+        groupCommands: 'safe',
+        allowed: new Set(),
+        groups: new Set(),
+        threads: new Set(),
+      }),
+      getApiBase: () => 'https://im.deepminer.com.cn/api',
+      getToken: () => 'bf_rotate_session_1234',
+      store,
+      api,
+      channelApi,
+      dsh: {
+        run: async (sess, _text, onCreated) => {
+          seenSessions.push(sess.session_id)
+          if (seenSessions.length === 1) throw new Error('session_missing')
+          await onCreated()
+          return 'recovered reply'
+        },
+        compactSession: async () => ({ ok: true }),
+      },
+      telemetry,
+    })
+
+    store.addJob('msg_rot_1', {
+      messageId: 'msg_rot_1',
+      sender: 'owner_1',
+      text: 'hello after missing',
+      channelType: 1,
+      channelId: 'owner_1',
+      ambient: false,
+      metadata: {},
+    }, Date.now())
+    const job = store.getJob(1)
+    await runner.execute(job, new AbortController().signal)
+
+    assert.equal(seenSessions.length, 2)
+    assert.notEqual(seenSessions[0], seenSessions[1])
+    const updated = store.getJob(1)
+    assert.equal(updated.state, 'sent')
+    assert.equal(updated.session_id, seenSessions[1])
+    assert.ok(calls.some((c) => c.url.endsWith('/v1/bot/sendMessage') && c.body?.includes('recovered reply')))
+
+    store.close()
+    reg.close()
+  })
+
+  it('BotSupervisor resolves ownerUid via api.identify() and admits owner /new and /help commands', async () => {
+    const { WebSocketServer } = await import('ws')
+    const { createCipheriv, createHash, createPublicKey, diffieHellman, generateKeyPairSync } = await import('node:crypto')
+    const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 })
+    await new Promise((r) => wss.once('listening', r))
+    const { port } = wss.address()
+
+    const writeVarint = (n) => {
+      const out = []
+      let v = n
+      do {
+        let b = v & 0x7f
+        v >>>= 7
+        if (v) b |= 0x80
+        out.push(b)
+      } while (v)
+      return Buffer.from(out)
+    }
+    const writeU16 = (v) => { const b = Buffer.alloc(2); b.writeUInt16BE(v); return b }
+    const writeU32 = (v) => { const b = Buffer.alloc(4); b.writeUInt32BE(v >>> 0); return b }
+    const writeU64 = (v) => { const b = Buffer.alloc(8); b.writeBigUInt64BE(BigInt(v)); return b }
+    const writeStr = (v) => { const d = Buffer.from(v, 'utf8'); return Buffer.concat([writeU16(d.length), d]) }
+    const encodeWukongFrame = (type, body, flags = 0) => Buffer.concat([Buffer.from([(type << 4) | flags]), writeVarint(body.length), body])
+
+    wss.on('connection', (socket) => {
+      socket.once('message', (raw) => {
+        const buf = Buffer.from(raw)
+        let o = 1
+        while (buf[o++] & 0x80) {}
+        o += 2
+        const skipStr = () => { const len = buf.readUInt16BE(o); o += 2; const s = buf.subarray(o, o + len).toString('utf8'); o += len; return s }
+        skipStr(); skipStr(); skipStr(); o += 8
+        const clientPubB64 = skipStr()
+        const serverKeys = generateKeyPairSync('x25519')
+        const serverPubRaw = serverKeys.publicKey.export({ format: 'der', type: 'spki' }).subarray(-32).toString('base64')
+        const salt = '0123456789abcdef'
+        const clientKey = createPublicKey({
+          format: 'der',
+          type: 'spki',
+          key: Buffer.concat([Buffer.from('302a300506032b656e032100', 'hex'), Buffer.from(clientPubB64, 'base64')]),
+        })
+        const secret = diffieHellman({ privateKey: serverKeys.privateKey, publicKey: clientKey }).toString('base64')
+        const aesKey = Buffer.from(createHash('md5').update(secret).digest('hex').slice(0, 16))
+        const iv = Buffer.from(salt).subarray(0, 16)
+        const connack = Buffer.concat([Buffer.from([4]), writeU64(1n), Buffer.from([1]), writeStr(serverPubRaw), writeStr(salt), writeU64(0n)])
+        socket.send(encodeWukongFrame(2, connack, 1))
+
+        const encrypt = (v) => {
+          const c = createCipheriv('aes-128-cbc', aesKey, iv)
+          return Buffer.concat([c.update(v, 'utf8'), c.final()]).toString('base64')
+        }
+        const sendText = (messageId, messageSeq, clientNo, text) => {
+          const ts = Math.floor(Date.now() / 1000)
+          const fromUid = 'owner_1'
+          const channelId = 'owner_1'
+          const channelType = 1
+          const payload = encrypt(JSON.stringify({ type: 1, content: text }))
+          const msgKey = createHash('md5').update(encrypt(`${messageId}${messageSeq}${clientNo}${ts}${fromUid}${channelId}${channelType}${payload}`)).digest('hex')
+          const recvBody = Buffer.concat([
+            Buffer.from([0]),
+            writeStr(msgKey),
+            writeStr(fromUid),
+            writeStr(channelId),
+            Buffer.from([channelType]),
+            writeU32(0),
+            writeStr(clientNo),
+            writeU64(messageId),
+            writeU32(messageSeq),
+            writeU32(ts),
+            Buffer.from(payload),
+          ])
+          socket.send(encodeWukongFrame(5, recvBody))
+        }
+        sendText(9007199254742001n, 1, 'c_new_1', '/new')
+        sendText(9007199254742002n, 2, 'c_help_2', '/help')
+      })
+    })
+
+    const dataDir = makeTempDir()
+    const vault = makeMemoryVault()
+    const { fetchImpl, calls } = makeFakeFetch()
+    const ctx = makeMockCtx(dataDir, { services: { credentials: vault } })
+
+    const supervisor = new BotSupervisor({
+      dataDir,
+      ctx,
+      credentials: vault,
+      fetchImpl: async (url, init = {}) => {
+        if (String(url).endsWith('/v1/bot/register')) {
+          return new Response(JSON.stringify({
+            robot_id: 'bot_user_1',
+            im_token: 'im_tok_owner',
+            ws_url: `ws://127.0.0.1:${port}`,
+          }), { status: 200, headers: { 'content-type': 'application/json' } })
+        }
+        return fetchImpl(url, init)
+      },
+      disableRealtime: false,
+      createDshHost: () => makeFakeDsh(),
+    })
+
+    await supervisor.createAccount({
+      revision: supervisor.registry.getServerConfig().revision,
+      account: { label: 'Owner Cmd Bot', token: 'bf_ws_owner_cmd_1234', cwd: dataDir, senderPolicy: 'octo', dmCommands: 'safe' },
+    })
+    await supervisor.start()
+
+    const deadline = Date.now() + 2500
+    while (Date.now() < deadline && calls.filter((c) => c.url.endsWith('/v1/bot/sendMessage')).length < 2) {
+      await new Promise((r) => setTimeout(r, 25))
+    }
+
+    const sendBodies = calls.filter((c) => c.url.endsWith('/v1/bot/sendMessage')).map((c) => JSON.parse(c.body).payload.content)
+    assert.ok(sendBodies.some((t) => t.includes('全新的干净会话')), `Expected /new reply, got: ${JSON.stringify(sendBodies)}`)
+    assert.ok(sendBodies.some((t) => t.includes('/help')), `Expected /help reply, got: ${JSON.stringify(sendBodies)}`)
+
+    await supervisor.stop()
+    await new Promise((r) => wss.close(r))
+  })
 })

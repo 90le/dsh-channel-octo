@@ -336,6 +336,8 @@ export const zh = {
   reviewAttempts: '尝试 {n} 次',
   reviewHasResult: '已有回执',
   reviewNoResult: '无回执',
+  reviewMsgLabel: '消息',
+  reviewChLabel: '频道',
   reviewArchive: '归档',
   reviewDismiss: '忽略',
   reviewRequeue: '安全重入队',

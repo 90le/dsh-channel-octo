@@ -102,6 +102,7 @@ export interface ManagedBotRuntime {
   readonly recovery: RecoveryService
   readonly scheduler: LaneScheduler
   token: string
+  ownerUid?: string
   connectionIssue?: string
   realtimeAbort?: AbortController
   realtimeTask?: Promise<void>
@@ -436,8 +437,12 @@ export class BotSupervisor implements OctoAppController {
       fetchImpl: this.#fetchImpl,
       now: this.#now,
     })
+    const initialIdentity = await api.identify().catch(() => undefined)
+    const initialOwnerUid = initialIdentity?.ownerUid
     const telemetry = this.#getTelemetry(accountId)
     telemetry.setReviewCount(store.listReviewJobs({ limit: 200 }).length, this.#now())
+
+    const runtimeRef: { current?: ManagedBotRuntime } = {}
 
     const channelApi = new ChannelApi({
       request: (path, body, signal, opts) => api.requestRaw(path, body, signal, opts),
@@ -445,6 +450,9 @@ export class BotSupervisor implements OctoAppController {
         botUid: entry.account.botUid,
         spaceId: entry.account.spaceId,
         botKind: entry.account.botKind,
+        get ownerUid() {
+          return runtimeRef.current?.ownerUid ?? initialOwnerUid
+        },
         senderPolicy: entry.account.senderPolicy,
         channelPolicy: entry.account.channelPolicy,
         mentionPolicy: entry.account.mentionPolicy,
@@ -468,8 +476,6 @@ export class BotSupervisor implements OctoAppController {
           agentPreset: entry.account.agentPreset,
         })
 
-    const runtimeRef: { current?: ManagedBotRuntime } = {}
-
     const scheduler = new LaneScheduler(
       store,
       async (scheduled, signal) => {
@@ -489,7 +495,10 @@ export class BotSupervisor implements OctoAppController {
     const recovery = new RecoveryService({
       store,
       api,
-      getBotConfig: () => buildBotConfig(runtimeRef.current?.entry.account ?? entry.account),
+      getBotConfig: () => buildBotConfig(
+        runtimeRef.current?.entry.account ?? entry.account,
+        runtimeRef.current?.ownerUid ?? initialOwnerUid,
+      ),
       transport: () => (runtimeRef.current?.entry.account ?? entry.account).transport,
       onEnqueued: () => scheduler.wake(),
       now: this.#now,
@@ -498,7 +507,10 @@ export class BotSupervisor implements OctoAppController {
     const turnRunner = new TurnRunner({
       accountId,
       getAccount: () => runtimeRef.current?.entry.account ?? entry.account,
-      getBotConfig: () => buildBotConfig(runtimeRef.current?.entry.account ?? entry.account),
+      getBotConfig: () => buildBotConfig(
+        runtimeRef.current?.entry.account ?? entry.account,
+        runtimeRef.current?.ownerUid ?? initialOwnerUid,
+      ),
       getApiBase: () => this.registry.getServerConfig().endpoint,
       getToken: () => runtimeRef.current?.token ?? token,
       store,
@@ -561,11 +573,12 @@ export class BotSupervisor implements OctoAppController {
       recovery,
       scheduler,
       token,
+      ...(initialOwnerUid ? { ownerUid: initialOwnerUid } : {}),
     }
     runtimeRef.current = runtime
     this.#runtimes.set(accountId, runtime)
 
-    if (!this.#disableRealtime && entry.account.transport === 'websocket' && entry.account.botKind === 'user') {
+    if (!this.#disableRealtime && entry.account.transport === 'websocket') {
       const ctrl = new AbortController()
       runtime.realtimeAbort = ctrl
       runtime.realtimeTask = receiveRealtime({
@@ -584,7 +597,7 @@ export class BotSupervisor implements OctoAppController {
               timestamp: message.timestamp,
               payload: message.payload,
             },
-          }, buildBotConfig(runtime.entry.account))
+          }, buildBotConfig(runtime.entry.account, runtime.ownerUid ?? initialOwnerUid))
           if (!admitted) return
           if (admitted.command === 'stop') {
             runtime.turnRunner.stopRoute(admitted.channelType, admitted.channelId)
@@ -620,6 +633,13 @@ export class BotSupervisor implements OctoAppController {
         },
         onReconnect: () => {
           telemetry.recordWsReconnect(this.#now())
+          if (!runtime.ownerUid) {
+            void api.identify()
+              .then((id) => {
+                if (id.ownerUid) runtime.ownerUid = id.ownerUid
+              })
+              .catch(() => {})
+          }
           recovery.requestRecoveryPass()
         },
       }).catch((error) => {

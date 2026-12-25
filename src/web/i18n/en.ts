@@ -338,6 +338,8 @@ export const en: Record<I18nKey, string> = {
   reviewAttempts: '{n} attempt(s)',
   reviewHasResult: 'Has receipt',
   reviewNoResult: 'No receipt',
+  reviewMsgLabel: 'Msg',
+  reviewChLabel: 'Channel',
   reviewArchive: 'Archive',
   reviewDismiss: 'Dismiss',
   reviewRequeue: 'Safe requeue',
