@@ -363,7 +363,8 @@ describe('v3 security invariants (dist/server/index.js + real SQLite + real HTTP
       body: JSON.stringify({ action: 'requeue' }),
     })
     assert.equal(r3.status, 200)
-    assert.equal(rt.store.getJob(jUnexecuted.seq).state, 'queued')
+    // Requeue wakes LaneScheduler immediately, so the job may already be running or sent.
+    assert.ok(['queued', 'running', 'ready', 'sending', 'sent'].includes(rt.store.getJob(jUnexecuted.seq).state))
 
     disposeWeb()
     await supervisor.stop(CLOSE_DEADLINE_MS)

@@ -1135,7 +1135,11 @@ export class BotSupervisor implements OctoAppController {
   }
 
   disposeReview(accountId: AccountId, seq: number, action: 'archive' | 'dismiss' | 'requeue') {
-    return this.ops.disposeReview(accountId, seq, action)
+    const res = this.ops.disposeReview(accountId, seq, action)
+    if (action === 'requeue' && res.ok) {
+      this.#runtimes.get(accountId)?.scheduler.wake()
+    }
+    return res
   }
 
   ecoCliStatus(opts?: { readonly refresh?: boolean }) {

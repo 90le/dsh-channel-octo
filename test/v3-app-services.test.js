@@ -211,7 +211,7 @@ describe('v3 app services integration', () => {
   it('listOverrides and listChannels work with real RuntimeDb (no Map.map() crash)', async () => {
     const dataDir = makeTempDir()
     const vault = makeMemoryVault()
-    const { fetchImpl } = makeFakeFetch()
+    const { fetchImpl, calls } = makeFakeFetch()
     const ctx = makeMockCtx(dataDir, { services: { credentials: vault } })
 
     const supervisor = new BotSupervisor({
@@ -273,7 +273,7 @@ describe('v3 app services integration', () => {
     const dataDir = makeTempDir()
     const dbPath = join(dataDir, 'registry.sqlite')
     const vault = makeMemoryVault()
-    const { fetchImpl } = makeFakeFetch()
+    const { fetchImpl, calls } = makeFakeFetch()
 
     const reg1 = new RegistryDb(dbPath)
     const regService = new AccountRegistryService({ registry: reg1, credentials: vault, fetchImpl })
@@ -371,7 +371,7 @@ describe('v3 app services integration', () => {
   it('overview() includes real non-zero metrics.turnsTotal and doctor() reports real WAF fallback state', async () => {
     const dataDir = makeTempDir()
     const vault = makeMemoryVault()
-    const { fetchImpl } = makeFakeFetch()
+    const { fetchImpl, calls } = makeFakeFetch()
     const ctx = makeMockCtx(dataDir, { services: { credentials: vault } })
     const sseEvents = []
 
@@ -452,7 +452,7 @@ describe('v3 app services integration', () => {
 
   it('/new starts a clean session with NO handoff summary; /compact invokes DshHost.compactSession', async () => {
     const dataDir = makeTempDir()
-    const { fetchImpl } = makeFakeFetch()
+    const { fetchImpl, calls } = makeFakeFetch()
     const fakeDsh = makeFakeDsh()
     const store = new RuntimeDb(join(dataDir, 'runtime.sqlite'), 'bot_user_1')
     const telemetry = new AccountTelemetry('22222222-2222-4222-8222-222222222222')
@@ -553,7 +553,7 @@ describe('v3 app services integration', () => {
 
   it('RecoveryService has ZERO idle timer when no open cards and recovery is idle', () => {
     const dataDir = makeTempDir()
-    const { fetchImpl } = makeFakeFetch()
+    const { fetchImpl, calls } = makeFakeFetch()
     const store = new RuntimeDb(join(dataDir, 'runtime.sqlite'), 'bot_user_1')
     const api = new OctoClient({ apiBase: 'https://im.deepminer.com.cn/api', token: 'bf_rec_123456', fetchImpl })
 
@@ -595,7 +595,7 @@ describe('v3 app services integration', () => {
     const dataDir = makeTempDir()
     const backupDir = join(dataDir, 'backups')
     const vault = makeMemoryVault()
-    const { fetchImpl } = makeFakeFetch()
+    const { fetchImpl, calls } = makeFakeFetch()
     const reg = new RegistryDb(join(dataDir, 'registry.sqlite'))
     const regService = new AccountRegistryService({ registry: reg, credentials: vault, fetchImpl })
     const entry = await regService.createAccount({
@@ -678,7 +678,7 @@ describe('v3 app services integration', () => {
   it('accepts both aggregate accountRevision and per-entity revision while rejecting stale revisions', async () => {
     const dataDir = makeTempDir()
     const vault = makeMemoryVault()
-    const { fetchImpl } = makeFakeFetch()
+    const { fetchImpl, calls } = makeFakeFetch()
     const ctx = makeMockCtx(dataDir, { services: { credentials: vault } })
 
     const supervisor = new BotSupervisor({
@@ -1034,7 +1034,7 @@ describe('v3 app services integration', () => {
   it('options().policies reads DSH permissionPresets.names getter and maps legacy permission "default"', async () => {
     const dir = makeTempDir()
     const vault = makeMemoryVault()
-    const { fetchImpl } = makeFakeFetch()
+    const { fetchImpl, calls } = makeFakeFetch()
     const appliedPerms = []
     const permSvc = {
       get names() { return ['workspace-write', 'danger-full-access'] },
@@ -1297,7 +1297,7 @@ describe('v3 app services integration', () => {
   it('options() iterates llm.listProviders() + listModels(provider) and prefers agentPresets.list()', async () => {
     const dir = makeTempDir()
     const vault = makeMemoryVault()
-    const { fetchImpl } = makeFakeFetch()
+    const { fetchImpl, calls } = makeFakeFetch()
     const llm = {
       listProviders: () => [{ id: 'zai-coding-cn' }, { id: 'broken-provider' }, { id: 'deepseek' }],
       listModels: async (provider) => {
@@ -1366,5 +1366,58 @@ describe('v3 app services integration', () => {
     assert.equal(store.requeueReviewJob(3).ok, false)
 
     store.close()
+  })
+
+  it('BotSupervisor.disposeReview(requeue) wakes LaneScheduler and executes the job immediately', async () => {
+    const dataDir = makeTempDir()
+    const vault = makeMemoryVault()
+    const { fetchImpl, calls } = makeFakeFetch()
+    const ctx = makeMockCtx(dataDir, { services: { credentials: vault } })
+
+    const supervisor = new BotSupervisor({
+      dataDir,
+      ctx,
+      credentials: vault,
+      fetchImpl,
+      disableRealtime: true,
+      createDshHost: () => ({
+        run: async (_sess, _text, onCreated) => {
+          await onCreated()
+          return 'requeued reply ok'
+        },
+        compactSession: async () => ({ ok: true }),
+      }),
+    })
+
+    const { account } = await supervisor.createAccount({
+      revision: supervisor.registry.getServerConfig().revision,
+      account: { label: 'Wake Bot', token: 'bf_wake_requeue_123456', cwd: dataDir },
+    })
+    await supervisor.start()
+
+    const store = supervisor.getRuntime(account.id).store
+    store.addJob('m_wake_1', {
+      messageId: 'm_wake_1',
+      sender: 'owner_1',
+      text: 'run me after requeue',
+      channelType: 1,
+      channelId: 'owner_1',
+      ambient: false,
+    }, Date.now())
+    store.reviewJob(1, 'session_open_failed: session "s1" already exists')
+
+    const res = supervisor.disposeReview(account.id, 1, 'requeue')
+    assert.equal(res.ok, true)
+
+    const deadline = Date.now() + 2500
+    while (Date.now() < deadline && store.getJob(1)?.state !== 'sent') {
+      await new Promise((r) => setTimeout(r, 25))
+    }
+    const finalJob = store.getJob(1)
+    assert.equal(finalJob.state, 'sent')
+    assert.ok(finalJob.result_id)
+    assert.ok(calls.some((c) => c.url.endsWith('/v1/bot/sendMessage') && c.body?.includes('requeued reply ok')))
+
+    await supervisor.stop()
   })
 })
