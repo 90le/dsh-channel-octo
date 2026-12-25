@@ -132,17 +132,39 @@ function makeSimulatedDshContext({ variant = '0.3.x', vault = makeMemoryVault(),
   return ctx
 }
 
+const BAD_FETCH_PORTS = new Set([
+  1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69, 77, 79,
+  87, 95, 101, 102, 103, 104, 109, 110, 111, 113, 115, 117, 119, 123, 135, 137,
+  139, 143, 161, 179, 389, 427, 465, 512, 513, 514, 515, 526, 530, 531, 532, 540,
+  548, 554, 556, 563, 587, 601, 636, 989, 990, 993, 995, 1719, 1720, 1723, 2049,
+  3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668, 6669, 6679,
+  6697, 10080,
+])
+
 /**
  * Starts a real node:http server wrapping the registered gateway handler.
+ * Retries ephemeral binding if the OS assigns a WHATWG Fetch forbidden port.
  */
 async function startGatewayHttpServer(handler) {
-  const srv = createServer((req, res) => {
-    void handler(req, res)
-  })
-  servers.push(srv)
-  await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve))
-  const addr = srv.address()
-  return `http://127.0.0.1:${addr.port}`
+  for (let attempt = 0; attempt < 16; attempt++) {
+    const srv = createServer((req, res) => {
+      void handler(req, res)
+    })
+    await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve))
+    const addr = srv.address()
+    if (!BAD_FETCH_PORTS.has(addr.port)) {
+      servers.push(srv)
+      return { srv, baseUrl: `http://127.0.0.1:${addr.port}` }
+    }
+    await new Promise((resolve) => srv.close(() => resolve()))
+  }
+  throw new Error('could_not_bind_non_forbidden_port')
+}
+
+async function closeServer(srv) {
+  const idx = servers.indexOf(srv)
+  if (idx !== -1) servers.splice(idx, 1)
+  await new Promise((resolve) => srv.close(() => resolve()))
 }
 
 /**
@@ -304,7 +326,7 @@ describe('v3 E2E real-SQLite + real-HTTP integration (dist/server/index.js)', ()
       assert.ok(route, `route registered for DSH ${variant}`)
       assert.equal(route.path, '/api/dsh-channel-octo')
 
-      const baseUrl = await startGatewayHttpServer(route.handler)
+      const { baseUrl } = await startGatewayHttpServer(route.handler)
 
       // Overview returns 200 with Cache-Control: no-store
       const ovRes = await fetch(`${baseUrl}/api/dsh-channel-octo`)
@@ -367,7 +389,7 @@ describe('v3 E2E real-SQLite + real-HTTP integration (dist/server/index.js)', ()
     })
     let disposeWeb = registerWeb(ctx, supervisor)
     const route = ctx.getRegisteredRoute()
-    const baseUrl = await startGatewayHttpServer(route.handler)
+    const { srv: firstSrv, baseUrl } = await startGatewayHttpServer(route.handler)
     const hdrs = { 'X-DSH-Octo-Client': '1', 'Content-Type': 'application/json' }
 
     // Create account via REAL HTTP POST /accounts
@@ -521,6 +543,7 @@ describe('v3 E2E real-SQLite + real-HTTP integration (dist/server/index.js)', ()
 
     // Full close & reopen of BotSupervisor + RegistryDb + HTTP gateway!
     disposeWeb()
+    await closeServer(firstSrv)
     await supervisor.stop(CLOSE_DEADLINE_MS)
 
     supervisor = new BotSupervisor({
@@ -533,7 +556,7 @@ describe('v3 E2E real-SQLite + real-HTTP integration (dist/server/index.js)', ()
     })
     await supervisor.start()
     disposeWeb = registerWeb(ctx, supervisor)
-    const restartedBaseUrl = await startGatewayHttpServer(ctx.getRegisteredRoute().handler)
+    const { baseUrl: restartedBaseUrl } = await startGatewayHttpServer(ctx.getRegisteredRoute().handler)
 
     // Duplicate idempotency key MUST still be blocked after full restart!
     const dupRes = await fetch(`${restartedBaseUrl}/api/dsh-channel-octo/accounts/${accountId}/proactive-push`, {
