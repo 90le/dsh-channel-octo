@@ -187,11 +187,10 @@ export function apply(ctx: ContextWithEffect): void {
   const store = new StudioStore()
 
   const getLang = () => detectLang(ctx.locale?.getSnapshot?.()?.active)
-  const useLang = () => useSyncExternalStore(
-    ctx.locale?.subscribe ?? (() => () => {}),
-    getLang,
-    getLang,
+  const subscribeLang = (listener: () => void) => (
+    typeof ctx.locale?.subscribe === 'function' ? ctx.locale.subscribe(listener) : () => {}
   )
+  const useLang = () => useSyncExternalStore(subscribeLang, getLang, getLang)
   const useStoreState = () => useSyncExternalStore(store.subscribe, store.getState, store.getState)
 
   let loadedStudio: ComponentType | null = null
