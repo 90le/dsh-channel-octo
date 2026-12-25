@@ -170,21 +170,35 @@ test('cards: AST builder, UTF-8 budget, Markdown escaper, SHA-256 dedup, WAF 403
   // Key order independence for SHA-256 frame fingerprint.
   assert.equal(frameFingerprint({ a: 1, b: 2 }), frameFingerprint({ b: 2, a: 1 }))
 
-  // WAF 403 fallback state machine: official JSON 403 NEVER falls back.
+  // WAF 403 fallback state machine: official JSON 403 and bare/JSON 403s NEVER fall back.
   const waf = new WafFallbackState('compact')
   assert.equal(isOfficialBusiness403({ status: 403, officialCode: 'err.server.bot_api.not_group_member' }), true)
   assert.equal(isWafBlockSignal({ status: 403, officialCode: 'err.server.bot_api.not_group_member' }), false)
+  assert.equal(isWafBlockSignal({ status: 403 }), false)
+  assert.equal(isWafBlockSignal({ status: 403, contentType: 'application/json' }), false)
+  assert.equal(isWafBlockSignal({ status: 403, contentType: 'application/json; charset=utf-8' }), false)
+  assert.equal(isWafBlockSignal({ status: 403, contentType: 'text/html; charset=utf-8' }), true)
+  assert.equal(isWafBlockSignal({ status: 403, contentType: 'application/xhtml+xml' }), true)
+  assert.equal(isWafBlockSignal({ status: 403, wafBlocked: true }), true)
+  assert.equal(isWafBlockSignal({ status: 403, wafBlocked: true, officialCode: 'err.shared.auth.forbidden' }), false)
+
   const officialRes = waf.recordError({ status: 403, officialCode: 'err.server.bot_api.not_group_member' })
   assert.equal(officialRes.fellBack, false)
   assert.equal(officialRes.reason, 'official_business_403')
+  const bare403Res = waf.recordError({ status: 403 })
+  assert.equal(bare403Res.fellBack, false)
+  assert.equal(bare403Res.reason, 'ignored')
+  const json403Res = waf.recordError({ status: 403, contentType: 'application/json' })
+  assert.equal(json403Res.fellBack, false)
+  assert.equal(json403Res.reason, 'ignored')
   assert.deepEqual(waf.getHealth(), { profile: 'compact', wafBlockedCount: 0, lastWafAt: null })
 
-  const d1 = waf.recordError({ status: 403 }, 1_700_000_000_000)
+  const d1 = waf.recordError({ status: 403, contentType: 'text/html; charset=utf-8' }, 1_700_000_000_000)
   assert.equal(d1.fellBack, true)
   assert.equal(d1.profile, 'display')
   assert.equal(waf.canSendCard(), true)
 
-  const d2 = waf.recordError({ status: 403 }, 1_700_000_005_000)
+  const d2 = waf.recordError({ status: 403, wafBlocked: true }, 1_700_000_005_000)
   assert.equal(d2.fellBack, true)
   assert.equal(d2.profile, 'typing')
   assert.equal(waf.canSendCard(), false)

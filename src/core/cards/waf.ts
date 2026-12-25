@@ -14,6 +14,7 @@ export const WAF_FALLBACK_ORDER: readonly WafProfile[] = Object.freeze([
 ])
 
 const OFFICIAL_CODE_PREFIX_RE = /^err\.(?:shared|server)\.[A-Za-z0-9_.-]+$/
+const HTML_CONTENT_TYPE_RE = /^\s*(?:text\/html|application\/xhtml\+xml)(?:\s*;|$)/i
 
 export interface WafErrorLike {
   readonly status?: number
@@ -43,7 +44,8 @@ export function isWafBlockSignal(error: WafErrorLike | null | undefined): boolea
   if (!error) return false
   if (isOfficialBusiness403(error)) return false
   if (error.wafBlocked === true) return true
-  return error.status === 403
+  if (error.status !== 403) return false
+  return typeof error.contentType === 'string' && HTML_CONTENT_TYPE_RE.test(error.contentType)
 }
 
 export function nextWafProfile(current: WafProfile): WafProfile {
