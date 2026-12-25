@@ -31,7 +31,7 @@ import { createEmptyMetrics } from './telemetry.ts'
 
 export interface VaultCredentialsLike {
   set?(key: string, value: string): Promise<void> | void
-  resolve?(key: string): Promise<string | undefined> | string | undefined
+  resolve?(key: string): Promise<string | { readonly value?: string } | undefined> | string | { readonly value?: string } | undefined
   unset?(key: string): Promise<void> | void
 }
 
@@ -181,7 +181,10 @@ export class AccountRegistryService {
     if (!ref) return undefined
     const vault = getVault(this.#explicitCredentials, this.#ctx)
     if (!hasVault(vault)) return undefined
-    const value = await vault.resolve(ref)
+    const resolved = await vault.resolve(ref)
+    const value = typeof resolved === 'string'
+      ? resolved
+      : (resolved && typeof resolved === 'object' && typeof resolved.value === 'string' ? resolved.value : undefined)
     return typeof value === 'string' && validToken(value, entry.account.botKind) ? value : undefined
   }
 
@@ -262,7 +265,7 @@ export class AccountRegistryService {
       botKind: verified.botKind,
       secretRef,
       cwd: input.cwd || this.#defaultCwd,
-      transport: verified.botKind === 'app' ? 'events' : 'websocket',
+      transport: 'websocket',
       enabled: input.enabled ?? true,
       ...(input.provider ? { provider: input.provider } : defaultModel?.provider ? { provider: defaultModel.provider } : {}),
       ...(input.model ? { model: input.model } : defaultModel?.model ? { model: defaultModel.model } : {}),

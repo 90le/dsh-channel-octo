@@ -788,4 +788,59 @@ describe('v3 app services integration', () => {
 
     await supervisor.stop()
   })
+
+  it('unwraps DSH Vault { value } credential objects and defaults App Bots to websocket transport', async () => {
+    const dir = makeTempDir()
+    const map = new Map()
+    const dshVault = {
+      set: async (k, v) => { map.set(k, v) },
+      resolve: async (k) => (map.has(k) ? { value: map.get(k) } : undefined),
+      unset: async (k) => { map.delete(k) },
+    }
+    const fetchImpl = async (url) => {
+      const u = String(url)
+      if (u.endsWith('/v1/auth/verify-bot')) {
+        return new Response(JSON.stringify({ bot_uid: 'user_bot_99', space_id: 'space_99', owner_uid: 'owner_99' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (u.endsWith('/v1/bot/register')) {
+        return new Response(JSON.stringify({
+          robot_id: 'app_test_bot',
+          owner_uid: 'owner_99',
+          im_token: 'im_tok_99',
+          ws_url: 'wss://ws.example.invalid/ws',
+        }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+    const registryDb = new RegistryDb(join(dir, 'registry.sqlite'))
+    const registry = new AccountRegistryService({
+      registry: registryDb,
+      ctx: makeMockCtx(dir, { services: { credentials: dshVault } }),
+      credentials: dshVault,
+      fetchImpl,
+      defaultCwd: dir,
+    })
+
+    const userCreated = await registry.createAccount({
+      revision: registry.accountRevision(),
+      account: { label: 'User Bot', token: 'bf_fixture_vault_object_token', cwd: dir, enabled: true },
+    })
+    assert.equal(await registry.resolveToken(userCreated), 'bf_fixture_vault_object_token')
+    assert.equal(userCreated.account.transport, 'websocket')
+
+    const appCreated = await registry.createAccount({
+      revision: registry.accountRevision(),
+      account: { label: 'App Bot', token: 'app_fixture_vault_object_token', cwd: dir, enabled: true },
+    })
+    assert.equal(await registry.resolveToken(appCreated), 'app_fixture_vault_object_token')
+    assert.equal(appCreated.account.transport, 'websocket')
+
+    registryDb.close()
+  })
 })
