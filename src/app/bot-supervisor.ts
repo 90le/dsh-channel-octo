@@ -641,7 +641,7 @@ export class BotSupervisor {
 
   async reconnectAccount(accountId: AccountId, revision?: string): Promise<AccountSummary> {
     const entry = this.registry.requireEntry(accountId)
-    if (revision !== undefined && revision !== entry.revision) {
+    if (revision !== undefined && !this.registry.matchesRevision(revision, entry.revision)) {
       throw new AppError('account_changed')
     }
     await this.stopAccount(accountId)
@@ -872,7 +872,7 @@ export class BotSupervisor {
     signal?: AbortSignal,
   ): Promise<{ ok: true; action: 'publish' | 'clear' }> {
     const entry = this.registry.requireEntry(accountId)
-    if (revision !== entry.revision) throw new AppError('account_changed')
+    if (!this.registry.matchesRevision(revision, entry.revision)) throw new AppError('account_changed')
     if (entry.account.botKind === 'app') {
       throw new AppError('app_bot_operation_unavailable')
     }

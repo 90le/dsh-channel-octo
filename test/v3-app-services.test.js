@@ -674,4 +674,118 @@ describe('v3 app services integration', () => {
     assert.match(readFileSync(join(ws1, 'AGENTS.md'), 'utf8'), /dsh-octo-cli:start/)
     assert.match(readFileSync(join(ws2, 'AGENTS.md'), 'utf8'), /dsh-octo-cli:start/)
   })
+
+  it('accepts both aggregate accountRevision and per-entity revision while rejecting stale revisions', async () => {
+    const dataDir = makeTempDir()
+    const vault = makeMemoryVault()
+    const { fetchImpl } = makeFakeFetch()
+    const ctx = makeMockCtx(dataDir, { services: { credentials: vault } })
+
+    const supervisor = new BotSupervisor({
+      dataDir,
+      ctx,
+      credentials: vault,
+      fetchImpl,
+      disableRealtime: true,
+      createDshHost: () => makeFakeDsh(),
+    })
+
+    const { account } = await supervisor.createAccount({
+      revision: supervisor.registry.getServerConfig().revision,
+      account: {
+        label: 'Rev Bot',
+        token: 'bf_revision_token_1234567890',
+        cwd: dataDir,
+      },
+    })
+    await supervisor.start()
+
+    // 1. Aggregate accountRevision succeeds for saveServerEndpoint, updateAccount,
+    //    setAccountEnabled, saveAccountRules, reconnectAccount, updateBotCommands.
+    const agg0 = supervisor.overview().accountRevision
+    supervisor.saveServerEndpoint({
+      endpoint: 'https://octo.example.com/api',
+      revision: agg0,
+    })
+    assert.equal(supervisor.registry.getServerConfig().endpoint, 'https://octo.example.com/api')
+
+    const agg1 = supervisor.overview().accountRevision
+    assert.notEqual(agg1, agg0)
+    await supervisor.updateAccount(account.id, {
+      revision: agg1,
+      account: { label: 'Rev Bot Updated' },
+    })
+    assert.equal(supervisor.registry.requireEntry(account.id).account.label, 'Rev Bot Updated')
+
+    const agg2 = supervisor.overview().accountRevision
+    await supervisor.saveAccountRules(account.id, {
+      revision: agg2,
+      settings: { maxConcurrentTurns: 2 },
+    })
+    assert.equal(supervisor.registry.requireEntry(account.id).account.maxConcurrentTurns, 2)
+
+    const agg3 = supervisor.overview().accountRevision
+    await supervisor.setAccountEnabled(account.id, false, agg3)
+    assert.equal(supervisor.registry.requireEntry(account.id).account.enabled, false)
+
+    const agg4 = supervisor.overview().accountRevision
+    await supervisor.setAccountEnabled(account.id, true, agg4)
+    assert.equal(supervisor.registry.requireEntry(account.id).account.enabled, true)
+
+    const agg5 = supervisor.overview().accountRevision
+    await supervisor.reconnectAccount(account.id, agg5)
+    const cmdRes = await supervisor.updateBotCommands(account.id, 'publish', agg5)
+    assert.equal(cmdRes.ok, true)
+
+    // 2. Per-entity revision UUID also succeeds.
+    const entityRev = supervisor.registry.requireEntry(account.id).revision
+    await supervisor.updateAccount(account.id, {
+      revision: entityRev,
+      account: { label: 'Rev Bot Entity' },
+    })
+    assert.equal(supervisor.registry.requireEntry(account.id).account.label, 'Rev Bot Entity')
+
+    const serverRev = supervisor.registry.getServerConfig().revision
+    supervisor.saveServerEndpoint({
+      endpoint: 'https://im.deepminer.com.cn/api',
+      revision: serverRev,
+    })
+
+    // 3. Stale aggregate hash & stale entity UUID MUST fail closed!
+    assert.throws(
+      () => supervisor.saveServerEndpoint({ endpoint: 'https://evil.example.com/api', revision: agg0 }),
+      (err) => err.code === 'settings_changed',
+    )
+    await assert.rejects(
+      () => supervisor.updateAccount(account.id, { revision: entityRev, account: { label: 'Stale' } }),
+      (err) => err.code === 'account_changed',
+    )
+    await assert.rejects(
+      () => supervisor.saveAccountRules(account.id, { revision: agg1, settings: { maxConcurrentTurns: 3 } }),
+      (err) => err.code === 'settings_changed',
+    )
+    await assert.rejects(
+      () => supervisor.setAccountEnabled(account.id, false, agg1),
+      (err) => err.code === 'account_changed',
+    )
+    await assert.rejects(
+      () => supervisor.reconnectAccount(account.id, agg1),
+      (err) => err.code === 'account_changed',
+    )
+    await assert.rejects(
+      () => supervisor.updateBotCommands(account.id, 'clear', agg1),
+      (err) => err.code === 'account_changed',
+    )
+    await assert.rejects(
+      () => supervisor.removeAccount(account.id, agg1),
+      (err) => err.code === 'account_changed',
+    )
+
+    // Removing with current aggregate accountRevision succeeds.
+    const latestAgg = supervisor.overview().accountRevision
+    const removed = await supervisor.removeAccount(account.id, latestAgg)
+    assert.equal(removed.ok, true)
+
+    await supervisor.stop()
+  })
 })

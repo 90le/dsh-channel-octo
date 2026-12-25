@@ -133,11 +133,15 @@ export class AccountRegistryService {
     } catch {
       throw new AppError('invalid_server', 'endpoint must be valid HTTPS URL')
     }
+    const currentServer = this.registry.getServerConfig()
+    const expectedRevision = parsed.value.revision === this.accountRevision()
+      ? currentServer.revision
+      : parsed.value.revision
     try {
       const updated = this.registry.saveServerConfig({
         endpoint: normalized,
         pendingEndpoint: normalized,
-        expectedRevision: parsed.value.revision,
+        expectedRevision,
         nowMs: this.#now(),
       })
       this.#onServerChanged?.(updated)
@@ -166,6 +170,10 @@ export class AccountRegistryService {
 
   accountRevision(): string {
     return makeAccountRevision(this.registry.listAccounts(), this.registry.getServerConfig().revision)
+  }
+
+  matchesRevision(provided: string, entityRevision: string): boolean {
+    return provided === entityRevision || provided === this.accountRevision()
   }
 
   async resolveToken(entry: StoredAccountEntry): Promise<string | undefined> {
@@ -295,7 +303,7 @@ export class AccountRegistryService {
     const parsed = AccountUpdateInputSchema.safeParse(rawInput)
     if (!parsed.ok) throw new AppError('invalid_account', parsed.error.message)
     const current = this.requireEntry(accountId)
-    if (parsed.value.revision !== current.revision) {
+    if (!this.matchesRevision(parsed.value.revision, current.revision)) {
       throw new AppError('account_changed')
     }
     const patch = parsed.value.account
@@ -347,7 +355,7 @@ export class AccountRegistryService {
 
   setAccountEnabled(accountId: string, enabled: boolean, revision?: string): StoredAccountEntry {
     const current = this.requireEntry(accountId)
-    if (revision !== undefined && revision !== current.revision) {
+    if (revision !== undefined && !this.matchesRevision(revision, current.revision)) {
       throw new AppError('account_changed')
     }
     const saved = this.registry.upsertAccount(
@@ -362,7 +370,7 @@ export class AccountRegistryService {
     const parsed = AccountRulesUpdateSchema.safeParse(rawInput)
     if (!parsed.ok) throw new AppError('invalid_settings', parsed.error.message)
     const current = this.requireEntry(accountId)
-    if (parsed.value.revision !== current.revision) {
+    if (!this.matchesRevision(parsed.value.revision, current.revision)) {
       throw new AppError('settings_changed')
     }
     const patch = parsed.value.settings
@@ -387,7 +395,7 @@ export class AccountRegistryService {
 
   async removeAccount(accountId: string, revision?: string): Promise<StoredAccountEntry> {
     const current = this.requireEntry(accountId)
-    if (revision !== undefined && revision !== current.revision) {
+    if (revision !== undefined && !this.matchesRevision(revision, current.revision)) {
       throw new AppError('account_changed')
     }
     const removed = this.registry.deleteAccount(accountId)
