@@ -843,4 +843,63 @@ describe('v3 app services integration', () => {
 
     registryDb.close()
   })
+
+  it('updateBotCommands calls POST /v1/bot/setCommands and rejects App Bots', async () => {
+    const dataDir = makeTempDir()
+    const vault = makeMemoryVault()
+    const { fetchImpl, calls } = makeFakeFetch()
+    const ctx = makeMockCtx(dataDir, { services: { credentials: vault } })
+
+    const supervisor = new BotSupervisor({
+      dataDir,
+      ctx,
+      credentials: vault,
+      fetchImpl: async (url, init = {}) => {
+        if (String(url).endsWith('/v1/bot/register')) {
+          return new Response(JSON.stringify({
+            robot_id: 'app_cmd_bot',
+            owner_uid: 'owner_1',
+            im_token: 'im_tok_cmd',
+            ws_url: 'wss://ws.example.invalid/ws',
+          }), { status: 200, headers: { 'content-type': 'application/json' } })
+        }
+        return fetchImpl(url, init)
+      },
+      disableRealtime: true,
+      createDshHost: () => makeFakeDsh(),
+    })
+
+    const { account: userBot } = await supervisor.createAccount({
+      revision: supervisor.registry.getServerConfig().revision,
+      account: { label: 'User Cmd Bot', token: 'bf_cmd_menu_token_1234', cwd: dataDir },
+    })
+    const { account: appBot } = await supervisor.createAccount({
+      revision: supervisor.registry.getServerConfig().revision,
+      account: { label: 'App Cmd Bot', token: 'app_cmd_menu_token_1234', cwd: dataDir },
+    })
+    await supervisor.start()
+
+    const rev = supervisor.overview().accountRevision
+    const pubRes = await supervisor.updateBotCommands(userBot.id, 'publish', rev)
+    assert.equal(pubRes.ok, true)
+    assert.equal(pubRes.action, 'publish')
+
+    const clrRes = await supervisor.updateBotCommands(userBot.id, 'clear', rev)
+    assert.equal(clrRes.ok, true)
+    assert.equal(clrRes.action, 'clear')
+
+    const cmdCalls = calls.filter((c) => c.url.endsWith('/v1/bot/setCommands'))
+    assert.equal(cmdCalls.length, 2)
+    assert.equal(cmdCalls[0].method, 'POST')
+    assert.equal(JSON.parse(cmdCalls[0].body).commands.length, 8)
+    assert.equal(cmdCalls[1].method, 'POST')
+    assert.deepEqual(JSON.parse(cmdCalls[1].body).commands, [])
+
+    await assert.rejects(
+      () => supervisor.updateBotCommands(appBot.id, 'publish', rev),
+      (err) => err.code === 'app_bot_operation_unavailable',
+    )
+
+    await supervisor.stop()
+  })
 })

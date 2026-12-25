@@ -983,21 +983,23 @@ export class BotSupervisor implements OctoAppController {
     const rt = this.#runtimes.get(accountId)
     if (!rt) throw new AppError('channel_not_configured')
     try {
-      if (action === 'clear') {
-        await rt.api.requestRaw('/v1/bot/commands', JSON.stringify({ commands: [] }), signal, { method: 'PUT' })
-      } else {
-        await rt.api.requestRaw('/v1/bot/commands', JSON.stringify({
-          commands: [
-            { command: 'help', description: '显示帮助' },
-            { command: 'status', description: '查看当前状态' },
-            { command: 'new', description: '开启干净新会话' },
-            { command: 'stop', description: '停止当前任务' },
-            { command: 'compact', description: '压缩会话上下文' },
-            { command: 'rules', description: '查看当前规则' },
-            { command: 'tools', description: '查看工具权限' },
-            { command: 'model', description: '查看或切换模型' },
-          ],
-        }), signal, { method: 'PUT' })
+      const commands = action === 'clear'
+        ? []
+        : [
+            { command: 'help', description: '查看频道命令帮助' },
+            { command: 'status', description: '查看当前会话状态' },
+            { command: 'new', description: '开始新会话' },
+            { command: 'stop', description: '停止当前频道正在处理的任务' },
+            { command: 'compact', description: '压缩当前会话上下文' },
+            { command: 'rules', description: '查看当前频道规则' },
+            { command: 'tools', description: '查看当前频道可用工具' },
+            { command: 'model', description: '查看或切换当前频道模型' },
+          ]
+      const res = await rt.api.requestRaw('/v1/bot/setCommands', JSON.stringify({ commands }), signal, { method: 'POST' }) as Record<string, unknown> | null | undefined
+      if (res && typeof res === 'object' && !Array.isArray(res)) {
+        if ((res.status !== undefined && res.status !== 200) || res.error != null || res.ok === false) {
+          throw new Error('bot_commands_failed')
+        }
       }
       return { ok: true, action }
     } catch {
