@@ -1,0 +1,733 @@
+import assert from 'node:assert/strict'
+import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync, mkdirSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { describe, it } from 'node:test'
+import {
+  APPROVAL_CHOICES,
+  ApprovalAdapter,
+  DshHost,
+  QuestionBridge,
+  RunClock,
+  RunContinuations,
+  RunInbox,
+  checkHostAuth,
+  prepareInput,
+  probeHostCapabilities,
+  readDeliverable,
+  readInstruction,
+  readWorkspaceInstructions,
+  resolveAgentPreset,
+  saveInstruction,
+  sessionExists,
+} from '../src/infra/dsh/index.ts'
+
+function createEventBus() {
+  const listeners = new Map()
+  return {
+    on(event, listener) {
+      let set = listeners.get(event)
+      if (!set) {
+        set = new Set()
+        listeners.set(event, set)
+      }
+      set.add(listener)
+      return () => set.delete(listener)
+    },
+    emit(event, ...args) {
+      for (const listener of [...(listeners.get(event) ?? [])]) {
+        listener(...args)
+      }
+    },
+  }
+}
+
+function makeFakeInbox() {
+  const inbox = {
+    nextStep: [],
+    nextTurn: [],
+    get hasPending() {
+      return this.nextStep.length > 0 || this.nextTurn.length > 0
+    },
+    locate(id) {
+      const stepIdx = this.nextStep.findIndex((m) => m.id === id)
+      if (stepIdx >= 0) return { target: 'nextStep', index: stepIdx }
+      const turnIdx = this.nextTurn.findIndex((m) => m.id === id)
+      if (turnIdx >= 0) return { target: 'nextTurn', index: turnIdx }
+      return undefined
+    },
+    mutate(target, index, deleteCount, items) {
+      this[target].splice(index, deleteCount, ...items)
+    },
+    remove(id) {
+      const loc = this.locate(id)
+      if (loc) this.mutate(loc.target, loc.index, 1, [])
+    },
+    claim(target, _turn) {
+      const chosen = [...this.nextStep, ...(target === 'next-turn' ? this.nextTurn.slice(0, 1) : [])]
+      for (const msg of chosen) this.remove(msg.id)
+      return chosen
+    },
+  }
+  return inbox
+}
+
+describe('capabilities & preset resolution (0.3.x / 0.4.x+)', () => {
+  it('probes absent optional services cleanly as false', () => {
+    const caps = probeHostCapabilities({ get: () => undefined })
+    assert.deepEqual(caps, {
+      webServer: false,
+      connectionAdmit: false,
+      permissionPresets: false,
+      userQuestions: false,
+      compaction: false,
+      speechToText: false,
+      credentials: false,
+      workspaceRegistry: false,
+      subagents: false,
+      jobs: false,
+      llm: false,
+      progressUpdates: false,
+    })
+  })
+
+  it('detects 0.3.x full services via runtime feature detection', () => {
+    const services = {
+      connection: { admit: () => ({ peer: { principal: { kind: 'owner' } } }) },
+      permissionPresets: { set: () => {}, current: () => 'standard' },
+      userQuestions: { answer: () => true },
+      compaction: { compactManual: async () => ({}) },
+      speechToText: { transcribe: async () => 'hello' },
+      credentials: { resolve: () => 'x', set: () => {} },
+      workspaceRegistry: { list: () => [] },
+      subagents: { waitForChildren: async () => false },
+      jobs: { list: () => [] },
+      llm: { listModels: () => [] },
+    }
+    const caps = probeHostCapabilities({
+      webServer: { register: () => () => {} },
+      get: (name) => services[name],
+    })
+    assert.equal(caps.webServer, true)
+    assert.equal(caps.connectionAdmit, true)
+    assert.equal(caps.permissionPresets, true)
+    assert.equal(caps.userQuestions, true)
+    assert.equal(caps.compaction, true)
+    assert.equal(caps.speechToText, true)
+    assert.equal(caps.credentials, true)
+    assert.equal(caps.workspaceRegistry, true)
+    assert.equal(caps.subagents, true)
+    assert.equal(caps.jobs, true)
+    assert.equal(caps.llm, true)
+    assert.equal(caps.progressUpdates, false)
+  })
+
+  it('detects 0.4.x+ progressUpdates, compactIfNeeded, and speech.recognize', () => {
+    const services = {
+      compaction: { compactIfNeeded: async () => ({}) },
+      speech: { recognize: async () => ({ text: 'ok' }) },
+      progressUpdates: { publish: () => {} },
+    }
+    const caps = probeHostCapabilities({ get: (name) => services[name] })
+    assert.equal(caps.compaction, true)
+    assert.equal(caps.speechToText, true)
+    assert.equal(caps.progressUpdates, true)
+  })
+
+  it('resolveAgentPreset never returns legacy octo-text', () => {
+    assert.equal(resolveAgentPreset({ agentPresets: { defaultId: 'coding', mount: async () => {} } }, undefined), 'coding')
+    assert.equal(resolveAgentPreset({ agentPresets: { defaultId: 'coding', mount: async () => {} } }, 'octo-text'), 'coding')
+    assert.equal(resolveAgentPreset({ agentPresets: { defaultId: 'octo-text', mount: async () => {} } }, 'octo-text'), 'standard')
+    assert.equal(resolveAgentPreset(undefined, '  research  '), 'research')
+    assert.equal(resolveAgentPreset(undefined, ''), 'standard')
+  })
+})
+
+describe('checkHostAuth fail-closed gate (0.3.x / 0.4.x+)', () => {
+  it('never calls legacy 0.2.x connection.requestRejection and fails closed with 503', () => {
+    let legacyCalled = false
+    const ctx = {
+      get: (name) =>
+        name === 'connection'
+          ? {
+              requestRejection() {
+                legacyCalled = true
+                return undefined
+              },
+            }
+          : undefined,
+    }
+    assert.equal(checkHostAuth(ctx, undefined, { url: '/api/dsh-channel-octo/overview', headers: { host: 'localhost' } }), 503)
+    assert.equal(legacyCalled, false)
+  })
+
+  it('admits owner principal and rejects non-owner or rejected requests', () => {
+    const makeCtx = (admit) => ({
+      webServer: { protocol: 'http:', register: () => () => {} },
+      get: (name) => (name === 'connection' ? { admit } : undefined),
+    })
+    const req = { method: 'GET', url: '/api/dsh-channel-octo/overview', headers: { host: '127.0.0.1:3000' } }
+
+    assert.equal(checkHostAuth(makeCtx(() => ({ peer: { principal: { kind: 'owner' } } })), undefined, req), undefined)
+    assert.equal(checkHostAuth(makeCtx(() => ({ peer: { principal: { kind: 'guest' } } })), undefined, req), 403)
+    assert.equal(checkHostAuth(makeCtx(() => ({ rejection: 401 })), undefined, req), 401)
+    assert.equal(checkHostAuth(makeCtx(() => ({ rejection: null })), undefined, req), 401)
+    assert.equal(checkHostAuth(makeCtx(() => null), undefined, req), 503)
+  })
+
+  it('falls back to host-authorized owner peer when connection.admit throws on un-injected context', () => {
+    const ctx = {
+      get: (name) =>
+        name === 'connection'
+          ? {
+              admit() {
+                throw new Error('missing authentication scope')
+              },
+            }
+          : undefined,
+    }
+    const req = { url: '/api/dsh-channel-octo/overview', headers: { host: 'localhost' } }
+    assert.equal(checkHostAuth(ctx, undefined, req, { principal: { kind: 'owner' } }), undefined)
+    assert.equal(checkHostAuth(ctx, undefined, req, { principal: { kind: 'viewer' } }), 403)
+    const aborted = AbortSignal.abort()
+    assert.equal(checkHostAuth(ctx, undefined, req, { principal: { kind: 'owner' }, signal: aborted }), 401)
+    assert.equal(checkHostAuth(ctx, undefined, req, undefined), 503)
+  })
+})
+
+describe('RunClock pause/resume', () => {
+  it('pauses during nested holds and expires only after execution resumes', async () => {
+    const clock = new RunClock(80)
+    await new Promise((r) => setTimeout(r, 25))
+    clock.pause()
+    clock.pause()
+    assert.equal(clock.paused, true)
+    await new Promise((r) => setTimeout(r, 90))
+    assert.equal(clock.signal.aborted, false)
+    clock.resume()
+    assert.equal(clock.paused, true)
+    clock.resume()
+    assert.equal(clock.paused, false)
+    await new Promise((r) => setTimeout(r, 90))
+    assert.equal(clock.signal.aborted, true)
+    assert.equal(clock.signal.reason?.name, 'TimeoutError')
+  })
+
+  it('supports unlimited timeout and validates invalid inputs', async () => {
+    const unlimited = new RunClock('unlimited')
+    unlimited.pause()
+    unlimited.resume()
+    assert.equal(unlimited.signal.aborted, false)
+    unlimited.close()
+    assert.throws(() => new RunClock(-1), /invalid_timeouts/)
+  })
+})
+
+describe('RunInbox Web vs Octo turn isolation', () => {
+  it('hides Web messages from Octo driver while keeping them visible and restoring on release', () => {
+    const bus = createEventBus()
+    const inbox = makeFakeInbox()
+    let woken = 0
+    const agent = {
+      id: 'sess-1',
+      inbox,
+      dispatch: { emit: () => {} },
+      wakeDriver: () => {
+        woken++
+      },
+      kick: () => ({
+        step: agent.inbox.nextStep.map((m) => m.id),
+        turn: agent.inbox.nextTurn.map((m) => m.id),
+        hasPending: agent.inbox.hasPending,
+      }),
+    }
+    const octoMsg = { id: 'octo-1', source: { kind: 'user' } }
+    const webMsg = { id: 'web-1', source: { kind: 'web' } }
+    inbox.nextTurn.push(octoMsg, webMsg)
+
+    const traffic = new RunInbox(
+      { agents: { get: () => agent, list: () => [agent] }, on: bus.on },
+      agent,
+      (_r, msg) => msg.id === 'octo-1',
+    )
+    traffic.admit(agent, octoMsg)
+
+    // External API/UI readers see the full durable inbox.
+    assert.equal(agent.inbox.nextTurn.length, 2)
+    // Inside kick(), the driver sees ONLY the admitted Octo message.
+    assert.deepEqual(agent.kick(), { step: [], turn: ['octo-1'], hasPending: true })
+    assert.equal(traffic.deferred, true)
+
+    // Release restores native inbox and wakes parked Web message.
+    traffic.release(true)
+    assert.equal(agent.inbox, inbox)
+    assert.equal(woken, 1)
+  })
+})
+
+describe('DshHost isolation, compaction, STT, and session state', () => {
+  it('refuses to mutate Web-owned writer permissions and rejects octo-text reuse', async () => {
+    const bus = createEventBus()
+    const agent = {
+      id: 'sess-shared',
+      status: 'idle',
+      session: { id: 'sess-shared', seq: 1, header: { cwd: '/ws' } },
+      ctx: { get: () => undefined, on: bus.on },
+      inbox: makeFakeInbox(),
+      whenIdle: async () => {},
+      followup: () => {},
+    }
+    const ctx = {
+      get: (name) =>
+        name === 'permissionPresets'
+          ? { current: () => 'read-only', set: () => { throw new Error('must_not_mutate_web_writer') } }
+          : undefined,
+      logger: () => ({ info() {}, warn() {}, error() {} }),
+      on: bus.on,
+      agents: { get: () => agent, list: () => [agent], create: async () => { throw new Error('unused') }, resume: async () => { throw new Error('unused') } },
+      agentDefaultModel: { currentSelection: () => ({ provider: 'deepseek', model: 'deepseek-chat' }) },
+      agentPresets: { defaultId: 'standard', composedPreset: () => 'standard', mount: async () => {} },
+      sessions: { flush: async () => {} },
+    }
+    const host = new DshHost(ctx, '/ws', 5_000, { permission: 'full-access' })
+    await assert.rejects(
+      () => host.run({ session_id: 'sess-shared', created: true }, 'hi', () => {}, new AbortController().signal, undefined, () => {}, 5_000, true),
+      /session_requires_owned_writer/,
+    )
+
+    // Legacy octo-text composed preset must not match standard.
+    ctx.agentPresets.composedPreset = () => 'octo-text'
+    await assert.rejects(
+      () => host.run({ session_id: 'sess-shared', created: true }, 'hi', () => {}, new AbortController().signal, undefined, () => {}, 5_000, false),
+      /session_preset_conflict/,
+    )
+  })
+
+  it('never injects duplicate AGENTS.md and injects SOUL.md only during active Octo turns', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsh-host-test-'))
+    try {
+      writeFileSync(join(dir, 'AGENTS.md'), '# Workspace AGENTS\nDo not duplicate me.', 'utf8')
+      writeFileSync(join(dir, 'SOUL.md'), 'Speak concisely in Chinese.', 'utf8')
+
+      const bus = createEventBus()
+      const contextEntries = []
+      const scoped = {
+        get(name) {
+          if (name === 'tools') return { restrict: () => () => {}, guard: () => () => {}, presentAs: () => () => {} }
+          if (name === 'systemPrompt') {
+            return {
+              context(spec) {
+                contextEntries.push(spec)
+                return () => {}
+              },
+              section: () => () => {},
+            }
+          }
+          return undefined
+        },
+        on: bus.on,
+      }
+
+      const inbox = makeFakeInbox()
+      const agent = {
+        id: 'sess-octo',
+        status: 'idle',
+        session: { id: 'sess-octo', seq: 1, header: { cwd: dir } },
+        ctx: scoped,
+        inbox,
+        dispatch: { emit: bus.emit },
+        whenIdle: async () => {},
+        kick: () => {},
+        wakeDriver: () => {},
+        followup(msg) {
+          queueMicrotask(() => {
+            bus.emit('agent/inbox/inserted', { agent, message: msg })
+            bus.emit('agent/inbox/claimed', { agent, message: msg, turn: 1 })
+            const soulSpec = contextEntries.find((e) => e.name === 'dsh-channel-octo.soul')
+            assert.ok(soulSpec, 'SOUL.md context must be registered')
+            assert.match(soulSpec.text(), /Speak concisely in Chinese/)
+            bus.emit('session/event', agent.session, {
+              type: 'assistant/message',
+              data: { turn: 1, message: { content: [{ type: 'text', text: '收到' }] } },
+            })
+            bus.emit('session/event', agent.session, {
+              type: 'turn/end',
+              data: { turn: 1, reason: { kind: 'completed' } },
+            })
+          })
+        },
+      }
+
+      let disposed = false
+      const ctx = {
+        get: () => undefined,
+        logger: () => ({ info() {}, warn() {}, error() {} }),
+        on: bus.on,
+        agents: {
+          get: () => undefined,
+          list: () => [],
+          create: async (opts) => {
+            await opts.setup(scoped, agent)
+            return {
+              agent,
+              dispose: async () => {
+                disposed = true
+              },
+            }
+          },
+          resume: async () => {
+            throw new Error('unused')
+          },
+        },
+        agentDefaultModel: { currentSelection: () => ({ provider: 'deepseek', model: 'deepseek-chat' }) },
+        agentPresets: { defaultId: 'standard', mount: async () => {} },
+        sessions: { flush: async () => {} },
+      }
+
+      const host = new DshHost(ctx, dir, 5_000, { permission: 'text-only' })
+      const reply = await host.run(
+        { session_id: 'sess-octo', created: false },
+        '你好',
+        () => {},
+        new AbortController().signal,
+        undefined,
+      )
+      assert.equal(reply, '收到')
+      assert.equal(disposed, true)
+      assert.equal(contextEntries.some((e) => /agents/i.test(e.name)), false)
+      // After turn ends, SOUL.md context must return empty string.
+      const soulSpec = contextEntries.find((e) => e.name === 'dsh-channel-octo.soul')
+      assert.equal(soulSpec.text(), '')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('refuses to forward contaminated/mixed Web+Octo turns', async () => {
+    const bus = createEventBus()
+    const scoped = {
+      get: (name) => (name === 'tools' ? { restrict: () => () => {}, guard: () => () => {} } : undefined),
+      on: bus.on,
+    }
+    const agent = {
+      id: 'sess-mix',
+      status: 'idle',
+      session: { id: 'sess-mix', seq: 1, header: { cwd: '/ws' } },
+      ctx: scoped,
+      inbox: makeFakeInbox(),
+      dispatch: { emit: bus.emit },
+      whenIdle: async () => {},
+      kick: () => {},
+      wakeDriver: () => {},
+      followup(msg) {
+        queueMicrotask(() => {
+          bus.emit('agent/inbox/claimed', { agent, message: msg, turn: 2 })
+          // Web message sneaks into same turn.
+          bus.emit('agent/inbox/claimed', { agent, message: { id: 'web-99', source: { kind: 'web' } }, turn: 2 })
+          bus.emit('session/event', agent.session, {
+            type: 'assistant/message',
+            data: { turn: 2, message: { content: [{ type: 'text', text: 'secret web reply' }] } },
+          })
+          bus.emit('session/event', agent.session, {
+            type: 'turn/end',
+            data: { turn: 2, reason: { kind: 'completed' } },
+          })
+        })
+      },
+    }
+    const ctx = {
+      get: () => undefined,
+      logger: () => ({ info() {}, warn() {}, error() {} }),
+      on: bus.on,
+      agents: {
+        get: () => undefined,
+        list: () => [],
+        create: async (opts) => {
+          await opts.setup(scoped, agent)
+          return { agent, dispose: async () => {} }
+        },
+        resume: async () => {
+          throw new Error('unused')
+        },
+      },
+      agentDefaultModel: { currentSelection: () => ({ provider: 'deepseek', model: 'deepseek-chat' }) },
+      agentPresets: { defaultId: 'standard', mount: async () => {} },
+      sessions: { flush: async () => {} },
+    }
+    const host = new DshHost(ctx, '/ws', 5_000, { permission: 'text-only' })
+    await assert.rejects(
+      () => host.run({ session_id: 'sess-mix', created: false }, 'hi', () => {}, new AbortController().signal, undefined),
+      /shared_turn_not_forwarded/,
+    )
+  })
+
+  it('compactSession probes compactManual then compactIfNeeded', async () => {
+    const idleAgent = { id: 's1', status: 'idle', session: { id: 's1' } }
+    let manualCalls = 0
+    let fallbackCalls = 0
+
+    const hostManual = new DshHost(
+      {
+        get: (n) =>
+          n === 'compaction'
+            ? {
+                compactManual: async () => {
+                  manualCalls++
+                  return { freed: 1200 }
+                },
+              }
+            : undefined,
+        logger: () => ({ info() {}, warn() {}, error() {} }),
+        on: () => () => {},
+        agents: { get: () => idleAgent, create: async () => { throw new Error('unused') }, resume: async () => { throw new Error('unused') } },
+        agentDefaultModel: { currentSelection: () => ({ provider: 'p', model: 'm' }) },
+        sessions: { flush: async () => {} },
+      },
+      '/ws',
+    )
+    const r1 = await hostManual.compactSession('s1')
+    assert.equal(r1.ok, true)
+    assert.equal(r1.compacted, true)
+    assert.equal(manualCalls, 1)
+
+    const hostFallback = new DshHost(
+      {
+        get: (n) =>
+          n === 'compaction'
+            ? {
+                compactIfNeeded: async (_agent, reason) => {
+                  assert.equal(reason, 'pressure')
+                  fallbackCalls++
+                  return { freed: 500 }
+                },
+              }
+            : undefined,
+        logger: () => ({ info() {}, warn() {}, error() {} }),
+        on: () => () => {},
+        agents: { get: () => idleAgent, create: async () => { throw new Error('unused') }, resume: async () => { throw new Error('unused') } },
+        agentDefaultModel: { currentSelection: () => ({ provider: 'p', model: 'm' }) },
+        sessions: { flush: async () => {} },
+      },
+      '/ws',
+    )
+    const r2 = await hostFallback.compactSession('s1')
+    assert.equal(r2.ok, true)
+    assert.equal(fallbackCalls, 1)
+
+    const hostMissing = new DshHost(
+      {
+        get: () => undefined,
+        logger: () => ({ info() {}, warn() {}, error() {} }),
+        on: () => () => {},
+      },
+      '/ws',
+    )
+    assert.deepEqual(await hostMissing.compactSession('s1'), { ok: false, reason: 'compaction_unavailable' })
+  })
+
+  it('transcribeAudio probes speechToText and speech fallback, exists checks persistence', async () => {
+    const host1 = new DshHost(
+      {
+        get: (n) => (n === 'speechToText' ? { transcribe: async () => '  你好世界  ' } : undefined),
+        logger: () => ({ info() {}, warn() {}, error() {} }),
+        on: () => () => {},
+      },
+      '/ws',
+    )
+    assert.equal(await host1.transcribeAudio({ bytes: new Uint8Array([1, 2, 3]), mime: 'audio/wav' }), '你好世界')
+    assert.equal(await host1.transcribeAudio({ bytes: new Uint8Array(0) }), '')
+
+    const host2 = new DshHost(
+      {
+        get: (n) =>
+          n === 'speech'
+            ? { recognize: async () => ({ text: 'fallback ok' }) }
+            : n === 'sessionPersistence'
+              ? { stat: async (id) => (id === 'saved' ? { id } : null) }
+              : undefined,
+        logger: () => ({ info() {}, warn() {}, error() {} }),
+        on: () => () => {},
+        agents: { get: () => undefined, create: async () => { throw new Error('unused') }, resume: async () => { throw new Error('unused') } },
+      },
+      '/ws',
+    )
+    assert.equal(await host2.transcribeAudio({ bytes: new Uint8Array([4]) }), 'fallback ok')
+    assert.equal(await host2.exists('saved'), true)
+    assert.equal(await host2.exists('missing'), false)
+    assert.equal(await sessionExists({ get: () => undefined }, 'unknown'), undefined)
+  })
+})
+
+describe('workspace instructions conflict detection (AGENTS.md / SOUL.md)', () => {
+  it('reads, saves with optimistic revision check, and rejects stale writes', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsh-inst-test-'))
+    try {
+      const initial = readInstruction(dir, 'SOUL.md')
+      assert.equal(initial.state, 'missing')
+      assert.equal(initial.revision, 'missing')
+
+      const saved = saveInstruction(dir, 'SOUL.md', { text: '# Persona\nHelpful', revision: 'missing' })
+      assert.equal(saved.state, 'present')
+      assert.equal(saved.text, '# Persona\nHelpful')
+
+      // Stale 'missing' revision must fail with instruction_changed.
+      assert.throws(
+        () => saveInstruction(dir, 'SOUL.md', { text: 'overwrite', revision: 'missing' }),
+        /instruction_changed/,
+      )
+
+      // External edit on disk invalidates previous revision.
+      writeFileSync(join(dir, 'SOUL.md'), '# External edit', 'utf8')
+      assert.throws(
+        () => saveInstruction(dir, 'SOUL.md', { text: 'stale write', revision: saved.revision }),
+        /instruction_changed/,
+      )
+      assert.equal(readFileSync(join(dir, 'SOUL.md'), 'utf8'), '# External edit')
+
+      // DTO helper reads both files cleanly.
+      const dto = readWorkspaceInstructions(dir)
+      assert.equal(dto.files['AGENTS.md'].exists, false)
+      assert.equal(dto.files['SOUL.md'].exists, true)
+
+      // Reject > 32 KiB writes and disallowed filenames.
+      assert.throws(
+        () => saveInstruction(dir, 'AGENTS.md', { text: 'a'.repeat(32 * 1024 + 1), revision: 'missing' }),
+        /invalid_instruction/,
+      )
+      assert.throws(() => readInstruction(dir, 'SECRET.md'), /invalid_instruction/)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('deliverable confinement & attachment preparation', () => {
+  it('reads regular workspace files and rejects traversal, credentials, private keys, and symlinks', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'dsh-media-root-'))
+    const outside = mkdtempSync(join(tmpdir(), 'dsh-media-outside-'))
+    try {
+      mkdirSync(join(root, 'out'))
+      writeFileSync(join(root, 'out', 'report.txt'), 'safe report', 'utf8')
+      writeFileSync(join(root, '.env'), 'SECRET=1', 'utf8')
+      writeFileSync(join(root, 'fake.txt'), '-----BEGIN PRIVATE KEY-----\nABC\n', 'utf8')
+      writeFileSync(join(outside, 'secret.txt'), 'outside data', 'utf8')
+
+      const ok = await readDeliverable(root, 'out/report.txt')
+      assert.equal(ok.name, 'report.txt')
+      assert.equal(ok.mime, 'text/plain')
+      assert.equal(ok.bytes.toString('utf8'), 'safe report')
+
+      await assert.rejects(() => readDeliverable(root, '../secret.txt'), /invalid_deliverable_path/)
+      await assert.rejects(() => readDeliverable(root, '.env'), /deliverable_credential_blocked/)
+      await assert.rejects(() => readDeliverable(root, 'fake.txt'), /deliverable_credential_blocked/)
+      await assert.rejects(() => readDeliverable(root, 'CON.txt'), /invalid_deliverable_path/)
+
+      try {
+        symlinkSync(join(outside, 'secret.txt'), join(root, 'escape.txt'))
+        await assert.rejects(() => readDeliverable(root, 'escape.txt'), /deliverable_outside_workspace/)
+      } catch (error) {
+        // Windows without symlink privilege may throw EPERM when creating test symlink.
+        if (error?.code !== 'EPERM') throw error
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      rmSync(outside, { recursive: true, force: true })
+    }
+  })
+
+  it('prepareInput inlines safe UTF-8 text and stores sniffed PNG images', async () => {
+    const saved = []
+    const ctx = {
+      get: (name) =>
+        name === 'attachments'
+          ? {
+              saveImages: async (imgs) => {
+                saved.push(...imgs)
+                return imgs.map((_i, idx) => ({ id: `img-${idx}` }))
+              },
+            }
+          : undefined,
+    }
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0])
+    const parts = await prepareInput(ctx, null, 'Check these', [
+      { bytes: Buffer.from('hello world', 'utf8'), name: 'note.txt', mime: 'text/plain' },
+      { bytes: png, name: 'shot.bin', mime: 'application/octet-stream' },
+    ])
+    assert.equal(parts[0].type, 'text')
+    assert.equal(parts[1].type, 'text')
+    assert.match(parts[1].text, /hello world/)
+    assert.equal(parts[2].type, 'image')
+    assert.equal(saved[0].mediaType, 'image/png')
+  })
+})
+
+describe('ApprovalAdapter & QuestionBridge (no deferred forms)', () => {
+  it('ApprovalAdapter grants allowed-once only for complete unredacted args and blocks redacted secrets', async () => {
+    const session = { id: 'sess-a', header: { cwd: '/ws' } }
+    const agent = { id: 'sess-a', session }
+    const waiting = []
+    let answerMode = 'allow'
+    const adapter = new ApprovalAdapter({
+      agent,
+      runId: 'run-1',
+      requester: 'u1',
+      signal: new AbortController().signal,
+      getTurn: () => 1,
+      authorize: () => true,
+      onWaiting: (w) => waiting.push(w),
+      onQuestion: async (questions) => {
+        const q = questions[0]
+        const selected = answerMode === 'allow' ? [APPROVAL_CHOICES.allow] : [APPROVAL_CHOICES.reject]
+        return { answers: [{ id: q.id, selected }] }
+      },
+    })
+
+    // Unredacted call -> allowed-once
+    adapter.observe(session, {
+      type: 'tool/call',
+      data: { turn: 1, callId: 'c1', name: 'read_file', arguments: JSON.stringify({ path: 'README.md' }) },
+    })
+    assert.equal(await adapter.handle({ agent, callId: 'c1', toolName: 'read_file' }, () => 'unavailable'), 'allowed-once')
+
+    // Redacted secret -> cannot allow
+    adapter.observe(session, {
+      type: 'tool/call',
+      data: { turn: 1, callId: 'c2', name: 'http_req', arguments: JSON.stringify({ apiKey: 'sk-1234567890abcdef' }) },
+    })
+    const outcome = await adapter.handle({ agent, callId: 'c2', toolName: 'http_req' }, () => 'unavailable')
+    assert.equal(outcome, 'unavailable')
+    assert.deepEqual(waiting, [true, false, true, false])
+    adapter.dispose()
+  })
+
+  it('QuestionBridge answers synchronously and exposes no deferred form method', async () => {
+    const sent = []
+    const bridge = new QuestionBridge({
+      api: {
+        send: async (_cid, text) => {
+          sent.push(text)
+        },
+      },
+      store: {
+        bindCard() {},
+        finishQuestionCard() {},
+        questionFeedbackSent() {},
+        unfinishedQuestionCards: () => [],
+      },
+    })
+    assert.equal('form' in bridge, false)
+
+    const asking = bridge.ask(
+      [{ id: 'q1', question: 'Pick env', options: [{ label: 'staging' }, { label: 'prod' }] }],
+      { sender: 'u1', session_id: 's1', channel_id: 'g1', channel_type: 2 },
+      new AbortController().signal,
+    )
+    await new Promise((r) => setTimeout(r, 10))
+    const active = bridge.match({ sender: 'u1', channelId: 'g1', channelType: 2 })
+    assert.ok(active)
+    assert.equal(bridge.text(active, '2'), true)
+    const res = await asking
+    assert.deepEqual(res, { answers: [{ id: 'q1', selected: ['prod'] }] })
+    assert.equal(sent.length, 1)
+  })
+})
