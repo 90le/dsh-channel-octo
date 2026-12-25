@@ -1,23 +1,24 @@
 {
   "name": "dsh-channel-octo",
-  "version": "2.0.0",
+  "version": "3.0.0",
   "description": "Octo IM as a native DeepSeek Harness Web channel",
   "private": true,
   "license": "UNLICENSED",
   "type": "module",
   "engines": {
     "node": "^24.0.0 || ^26.0.0",
-    "dsh": ">=0.2.1-rc.5"
+    "dsh": ">=0.3.0"
   },
-  "main": "./src/index.js",
+  "main": "./dist/server/index.js",
   "exports": {
-    ".": "./src/index.js",
-    "./client": "./src/client.js",
+    ".": "./dist/server/index.js",
+    "./client": "./dist/client/entry.js",
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./package.json": "./package.json"
   },
   "files": [
-    "src",
+    "dist/server",
+    "dist/client",
     "docs",
     "cordis.patch.yml",
     "README.md",
@@ -42,12 +43,22 @@
     }
   },
   "scripts": {
-    "test": "node --test",
-    "bench": "node scripts/bench.mjs",
-    "smoke:web": "node scripts/smoke-web.mjs"
+    "build": "node scripts/build-v3.mjs",
+    "prepack": "npm run build",
+    "typecheck": "tsc --noEmit",
+    "check:gates": "node scripts/check-v3-gates.mjs",
+    "test": "npm run build && node --test",
+    "bench": "node scripts/bench-v3.mjs"
   },
   "dependencies": {
     "mdast-util-from-markdown": "2.1.0",
     "ws": "8.22.2"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@types/react": "^19.0.0",
+    "@types/ws": "^8.5.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.8.0"
   }
 }
