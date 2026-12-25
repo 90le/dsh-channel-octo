@@ -72,7 +72,7 @@ const jobs = [
     options: {
       entryPoints: [resolve(root, 'src/web/studio.tsx')],
       bundle: true,
-      format: 'esm',
+      format: 'cjs',
       platform: 'browser',
       target: 'es2024',
       outfile: resolve(outDir, 'client/studio.js'),
@@ -80,6 +80,12 @@ const jobs = [
       jsx: 'automatic',
       minify: true,
       legalComments: 'none',
+      banner: {
+        js: 'export function __loadStudio(require){var module={exports:{}};var exports=module.exports;',
+      },
+      footer: {
+        js: 'return module.exports;}',
+      },
     },
   },
 ]

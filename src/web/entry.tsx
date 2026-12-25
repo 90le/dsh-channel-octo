@@ -81,6 +81,7 @@ function detectLang(locale?: string | null): Lang {
 }
 
 interface StudioModule {
+  __loadStudio?: (req: unknown) => StudioModule
   createStudioApp?: (opts: {
     store: StudioStore
     getLang: () => Lang
@@ -146,9 +147,17 @@ function ensureStyleTag(id: string, css: string): void {
   document.head.appendChild(el)
 }
 
+function resolveAssetUrl(file: string, version: string): string {
+  const rel = `api/dsh-channel-octo/${file}${version ? `?v=${encodeURIComponent(version)}` : ''}`
+  if (typeof document !== 'undefined' && document.baseURI) {
+    return new URL(rel, document.baseURI).href
+  }
+  return `${API_BASE}/${file}${version ? `?v=${encodeURIComponent(version)}` : ''}`
+}
+
 function ensureStudioCss(version: string): void {
   if (typeof document === 'undefined') return
-  const href = `${API_BASE}/studio.css${version ? `?v=${encodeURIComponent(version)}` : ''}`
+  const href = resolveAssetUrl('studio.css', version)
   const existing = document.getElementById(STUDIO_CSS_ID) as HTMLLinkElement | null
   if (existing) {
     if (existing.getAttribute('href') !== href) existing.setAttribute('href', href)
@@ -198,13 +207,14 @@ export function apply(ctx: ContextWithEffect): void {
     ensureStudioCss(version)
     if (loadedStudio) return Promise.resolve(loadedStudio)
     if (studioLoadPromise) return studioLoadPromise
-    const url = `${API_BASE}/studio.js${version ? `?v=${encodeURIComponent(version)}` : ''}`
+    const url = resolveAssetUrl('studio.js', version)
     studioLoadPromise = import(/* @vite-ignore */ url)
       .then((mod: StudioModule) => {
-        if (typeof mod.createStudioApp !== 'function') {
+        const resolved = typeof mod.__loadStudio === 'function' ? mod.__loadStudio(require) : mod
+        if (typeof resolved.createStudioApp !== 'function') {
           throw new Error('studio_module_invalid')
         }
-        const Comp = mod.createStudioApp({ store, getLang, onOpenSession: openSession })
+        const Comp = resolved.createStudioApp({ store, getLang, onOpenSession: openSession })
         loadedStudio = Comp
         return Comp
       })

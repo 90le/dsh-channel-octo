@@ -344,7 +344,9 @@ describe('v3 web bundle & static hygiene', () => {
     assert.equal(entrySrc.includes('StandaloneSidebar'), false)
     assert.equal(entrySrc.includes('requestRejection'), false)
 
-    assert.match(studioSrc, /from\s*["']react["']/)
+    assert.match(studioSrc, /^export function __loadStudio\(require\)\{/)
+    assert.doesNotMatch(studioSrc, /from\s*["']react["']/)
+    assert.match(studioSrc, /require\(["']react["']\)/)
     assert.equal(studioSrc.includes('react.production.min'), false)
     assert.ok(studioCss.includes('--dsw-alias-'), 'studio.css must map to DSH --dsw-alias-* tokens')
   })
