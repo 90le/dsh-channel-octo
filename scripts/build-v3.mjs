@@ -32,7 +32,7 @@ const jobs = [
     label: 'server',
     outfile: resolve(outDir, 'server/index.js'),
     options: {
-      entryPoints: [resolve(root, 'src/v3-entry.ts')],
+      entryPoints: [resolve(root, 'src/index.ts')],
       bundle: true,
       format: 'esm',
       platform: 'node',

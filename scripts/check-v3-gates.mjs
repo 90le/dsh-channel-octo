@@ -6,7 +6,7 @@ const root = resolve(fileURLToPath(import.meta.url), '../..')
 const srcDir = resolve(root, 'src')
 
 const ENTRYPOINTS = new Set([
-  'src/v3-entry.ts',
+  'src/index.ts',
   'src/web/entry.tsx',
   'src/web/studio.tsx',
   'src/contracts/index.ts',

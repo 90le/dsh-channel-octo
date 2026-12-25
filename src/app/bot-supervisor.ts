@@ -14,6 +14,8 @@
  */
 import { join } from 'node:path'
 import {
+  AccountCreateInputSchema,
+  AccountUpdateInputSchema,
   CLOSE_DEADLINE_MS,
   type AccountCreateInput,
   type AccountId,
@@ -32,12 +34,23 @@ import {
   type OctoCardHealth,
   type OverridesResponse,
   type OverviewResponse,
+  type ProactivePushRequest,
+  type ProactivePushResult,
+  type ProactiveRoutesResponse,
+  type ReviewListResponse,
+  type SaveOverrideInput,
   type ServerEndpointInput,
   type SseEvent,
   type TelemetrySnapshot,
   type UpgradeCheckResponse,
   type WorkspaceInstructionsResponse,
 } from '../contracts/index.ts'
+import type {
+  EcoSkillSnippetResult,
+  OctoAppController,
+  ProactiveRouteMutationInput,
+  VerifyTokenResponse,
+} from '../api/types.ts'
 import { AccountFSM, parseRouteKey, type DisplayCardProfile } from '../core/index.ts'
 import { ChannelApi } from '../infra/channel-api/index.ts'
 import {
@@ -46,6 +59,7 @@ import {
   saveInstruction,
   type InstructionFileName,
 } from '../infra/dsh/index.ts'
+import { generateEcoAgentsSnippet } from '../infra/eco/index.ts'
 import { OctoClient, admit, receiveRealtime, type OctoBotConfig } from '../infra/octo/index.ts'
 import { RegistryDb, RuntimeDb, type StoredAccountEntry } from '../infra/sqlite/index.ts'
 import { AccountRegistryService, type VaultCredentialsLike } from './account-registry.ts'
@@ -112,7 +126,7 @@ function buildBotConfig(account: AccountRecord, ownerUid?: string): OctoBotConfi
   }
 }
 
-export class BotSupervisor {
+export class BotSupervisor implements OctoAppController {
   readonly dataDir: string
   readonly uiVersion: string
   readonly canManage: boolean
@@ -680,14 +694,65 @@ export class BotSupervisor {
     })
   }
 
+  get overviewVersion(): number {
+    return this.#eventVersion
+  }
+
   // ---- Account CRUD & Catalog Facades ----
+
+  options(): Promise<AccountOptionsResponse> {
+    return this.accountOptions()
+  }
 
   accountOptions(): Promise<AccountOptionsResponse> {
     return this.registry.options()
   }
 
+  verify(token: string, accountId?: string, signal?: AbortSignal): Promise<VerifyTokenResponse> {
+    return this.verifyToken(token, accountId, signal)
+  }
+
   verifyToken(token: string, accountId?: string, signal?: AbortSignal) {
     return this.registry.verifyToken(token, accountId, signal)
+  }
+
+  async save(
+    accountId: AccountId | undefined,
+    input: AccountCreateInput | AccountUpdateInput,
+    signal?: AbortSignal,
+  ): Promise<{ account: AccountSummary; accountRevision: string }> {
+    if (accountId !== undefined) {
+      const parsed = AccountUpdateInputSchema.safeParse(input)
+      if (!parsed.ok) throw new AppError('invalid_account', parsed.error.message)
+      return this.updateAccount(accountId, parsed.value, signal)
+    }
+    const parsed = AccountCreateInputSchema.safeParse(input)
+    if (!parsed.ok) throw new AppError('invalid_account', parsed.error.message)
+    return this.createAccount(parsed.value, signal)
+  }
+
+  async setEnabled(accountId: AccountId, input: { readonly enabled: boolean; readonly revision: string }): Promise<AccountSummary> {
+    return this.setAccountEnabled(accountId, input.enabled, input.revision)
+  }
+
+  async saveRules(accountId: AccountId, input: AccountRulesUpdate): Promise<AccountSummary> {
+    return this.saveAccountRules(accountId, input)
+  }
+
+  async reconnect(accountId: AccountId, input: { readonly revision: string }): Promise<AccountSummary> {
+    return this.reconnectAccount(accountId, input.revision)
+  }
+
+  async remove(accountId: AccountId, input: { readonly revision: string }): Promise<{ ok: true; accountRevision: string }> {
+    return this.removeAccount(accountId, input.revision)
+  }
+
+  diagnose(accountId: AccountId): DoctorReport {
+    return this.doctor(accountId)
+  }
+
+  saveServer(input: ServerEndpointInput) {
+    return this.saveServerEndpoint(input)
   }
 
   async createAccount(input: AccountCreateInput, signal?: AbortSignal): Promise<{ account: AccountSummary; accountRevision: string }> {
@@ -815,7 +880,15 @@ export class BotSupervisor {
     }
   }
 
-  saveOverride(accountId: AccountId, channelId: string, override: ChannelOverride | null): OverridesResponse {
+  saveOverride(accountId: AccountId, input: SaveOverrideInput): OverridesResponse
+  saveOverride(accountId: AccountId, channelId: string, override: ChannelOverride | null): OverridesResponse
+  saveOverride(
+    accountId: AccountId,
+    inputOrChannelId: SaveOverrideInput | string,
+    overrideArg?: ChannelOverride | null,
+  ): OverridesResponse {
+    const channelId = typeof inputOrChannelId === 'string' ? inputOrChannelId : inputOrChannelId.channelId
+    const override = typeof inputOrChannelId === 'string' ? (overrideArg ?? null) : inputOrChannelId.override
     this.registry.requireEntry(accountId)
     const rt = this.#runtimes.get(accountId)
     if (!rt) throw new AppError('channel_not_configured')
@@ -836,9 +909,21 @@ export class BotSupervisor {
 
   // ---- Workspace Instructions & Native Bot Commands ----
 
+  accountWorkspaceInstructions(accountId: AccountId): WorkspaceInstructionsResponse {
+    return this.readWorkspaceInstructions(accountId)
+  }
+
   readWorkspaceInstructions(accountId: AccountId): WorkspaceInstructionsResponse {
     const entry = this.registry.requireEntry(accountId)
     return readWorkspaceInstructions(entry.account.cwd)
+  }
+
+  saveAccountWorkspaceInstruction(
+    accountId: AccountId,
+    file: InstructionFileName,
+    input: { readonly text: string; readonly version: string },
+  ): { readonly version: string; readonly bytes: number; readonly exists: boolean } {
+    return this.saveWorkspaceInstruction(accountId, file, input)
   }
 
   saveWorkspaceInstruction(
@@ -865,12 +950,28 @@ export class BotSupervisor {
     }
   }
 
-  async updateBotCommands(
+  updateBotCommands(
+    accountId: AccountId,
+    input: { readonly action: 'publish' | 'clear'; readonly revision: string },
+    signal?: AbortSignal,
+  ): Promise<{ ok: true; action: 'publish' | 'clear' }>
+  updateBotCommands(
     accountId: AccountId,
     action: 'publish' | 'clear',
     revision: string,
     signal?: AbortSignal,
+  ): Promise<{ ok: true; action: 'publish' | 'clear' }>
+  async updateBotCommands(
+    accountId: AccountId,
+    inputOrAction: { readonly action: 'publish' | 'clear'; readonly revision: string } | 'publish' | 'clear',
+    revisionOrSignal?: string | AbortSignal,
+    maybeSignal?: AbortSignal,
   ): Promise<{ ok: true; action: 'publish' | 'clear' }> {
+    const action = typeof inputOrAction === 'string' ? inputOrAction : inputOrAction.action
+    const revision = typeof inputOrAction === 'string'
+      ? (typeof revisionOrSignal === 'string' ? revisionOrSignal : '')
+      : inputOrAction.revision
+    const signal = typeof inputOrAction === 'string' ? maybeSignal : (revisionOrSignal instanceof AbortSignal ? revisionOrSignal : maybeSignal)
     const entry = this.registry.requireEntry(accountId)
     if (!this.registry.matchesRevision(revision, entry.revision)) throw new AppError('account_changed')
     if (entry.account.botKind === 'app') {
@@ -961,6 +1062,34 @@ export class BotSupervisor {
     }
   }
 
+  listProactiveRoutes(accountId: AccountId): ProactiveRoutesResponse {
+    return this.proactive.listRoutes(accountId)
+  }
+
+  saveProactiveRoute(accountId: AccountId, input: ProactiveRouteMutationInput): ProactiveRoutesResponse {
+    if ('remove' in input) {
+      const existing = this.registryDb.listProactiveRoutes(accountId).find((r) => r.routeId === input.routeId)
+      if (existing) {
+        this.proactive.deleteRoute(accountId, existing.channel_type, existing.channel_id)
+        return this.proactive.listRoutes(accountId)
+      }
+      const sep = input.routeId.indexOf(':')
+      const typeNum = sep > 0 ? Number(input.routeId.slice(0, sep)) : NaN
+      const channelId = sep > 0 ? input.routeId.slice(sep + 1) : ''
+      if ((typeNum === 1 || typeNum === 2 || typeNum === 5) && channelId) {
+        this.proactive.deleteRoute(accountId, typeNum, channelId)
+        return this.proactive.listRoutes(accountId)
+      }
+      throw new AppError('route_not_registered')
+    }
+    const route = 'route' in input ? input.route : input
+    return this.proactive.saveRoute(accountId, route)
+  }
+
+  proactivePush(accountId: AccountId, input: ProactivePushRequest, signal?: AbortSignal): Promise<ProactivePushResult> {
+    return this.proactive.push(accountId, input, signal)
+  }
+
   doctor(accountId: AccountId): DoctorReport {
     return this.ops.doctor(accountId)
   }
@@ -969,7 +1098,67 @@ export class BotSupervisor {
     return this.ops.telemetry(accountId)
   }
 
-  upgradeCheck(options?: { readonly accountId?: AccountId; readonly backup?: boolean }): UpgradeCheckResponse {
-    return this.ops.upgradeCheck(options)
+  listReviews(accountId: AccountId): ReviewListResponse {
+    return this.ops.listReviews(accountId)
+  }
+
+  disposeReview(accountId: AccountId, seq: number, action: 'archive' | 'dismiss' | 'requeue') {
+    return this.ops.disposeReview(accountId, seq, action)
+  }
+
+  ecoCliStatus(opts?: { readonly refresh?: boolean }) {
+    return this.eco.ecoCliStatus(opts)
+  }
+
+  checkEcoCliUpdate() {
+    return this.eco.checkEcoCliUpdate()
+  }
+
+  installEcoCli() {
+    return this.eco.installEcoCli()
+  }
+
+  applyEcoToWorkspaces(accountIds: string[]) {
+    return this.eco.applyEcoToWorkspaces(accountIds)
+  }
+
+  ecoSkillSnippet(
+    _accountId: string | undefined,
+    kind: 'skill' | 'agents',
+    opts?: { readonly includeDomains?: string[] },
+  ): EcoSkillSnippetResult {
+    const status = this.eco.ecoCliStatus()
+    const snippetOpts = {
+      available: status.available,
+      version: status.version,
+      ...(opts?.includeDomains ? { includeDomains: opts.includeDomains } : {}),
+    }
+    const snippet = kind === 'agents'
+      ? generateEcoAgentsSnippet(snippetOpts)
+      : this.eco.ecoSkillSnippet(snippetOpts)
+    return { kind, snippet }
+  }
+
+  exportConfig(): Record<string, unknown> {
+    return this.ops.exportConfig()
+  }
+
+  importConfig(payload: unknown) {
+    return this.ops.importConfig(payload)
+  }
+
+  upgradeCheck(accountId: string | undefined, opts?: { readonly backup?: boolean }): UpgradeCheckResponse
+  upgradeCheck(options?: { readonly accountId?: AccountId; readonly backup?: boolean }): UpgradeCheckResponse
+  upgradeCheck(
+    first?: AccountId | { readonly accountId?: AccountId; readonly backup?: boolean },
+    opts?: { readonly backup?: boolean },
+  ): UpgradeCheckResponse {
+    if (typeof first === 'string' || first === undefined) {
+      return this.ops.upgradeCheck({
+        ...(first !== undefined ? { accountId: first } : {}),
+        ...(opts?.backup !== undefined ? { backup: opts.backup } : {}),
+      })
+    }
+    return this.ops.upgradeCheck(first)
   }
 }

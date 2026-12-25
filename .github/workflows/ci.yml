@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, refactor/v3]
   pull_request:
-    branches: [main]
+    branches: [main, refactor/v3]
 
 jobs:
   test:
@@ -22,10 +22,16 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Verify architecture DAG acyclicity
-        run: node --test test/architecture-dag.test.js
+      - name: Typecheck strict TypeScript
+        run: npm run typecheck
 
-      - name: Run full test suite
+      - name: Build v3.0 server & client bundles
+        run: npm run build
+
+      - name: Verify architecture gates (0 cycles, 0 layer violations, 0 orphans)
+        run: npm run check:gates
+
+      - name: Run full test suite (unit, E2E integration, security invariants)
         run: npm test
 
       - name: Validate package manifest
