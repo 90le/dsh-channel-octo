@@ -574,7 +574,17 @@ export class BotSupervisor implements OctoAppController {
         signal: ctrl.signal,
         log: this.#log,
         accept: (message) => {
-          const admitted = admit({ message }, buildBotConfig(runtime.entry.account))
+          const admitted = admit({
+            message: {
+              message_id: message.messageId,
+              message_seq: message.messageSeq,
+              from_uid: message.fromUid,
+              channel_id: message.channelId,
+              channel_type: message.channelType,
+              timestamp: message.timestamp,
+              payload: message.payload,
+            },
+          }, buildBotConfig(runtime.entry.account))
           if (!admitted) return
           if (admitted.command === 'stop') {
             runtime.turnRunner.stopRoute(admitted.channelType, admitted.channelId)

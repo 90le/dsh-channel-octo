@@ -902,4 +902,132 @@ describe('v3 app services integration', () => {
 
     await supervisor.stop()
   })
+
+  it('BotSupervisor admits camelCase WukongMessage frames and replies to /help over realtime WS', async () => {
+    const { createCipheriv, createHash, createPublicKey, diffieHellman, generateKeyPairSync, randomBytes } = await import('node:crypto')
+    const { WebSocketServer } = await import('ws')
+    const { encodeWukongFrame } = await import('../src/infra/octo/wukong.ts')
+
+    const serverKeys = generateKeyPairSync('x25519')
+    const serverPubRaw = serverKeys.publicKey.export({ format: 'der', type: 'spki' }).subarray(-32).toString('base64')
+    const salt = randomBytes(16).toString('hex')
+    const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 })
+    await new Promise((r) => wss.once('listening', r))
+    const { port } = wss.address()
+
+    const writeStr = (s) => {
+      const b = Buffer.from(s)
+      const h = Buffer.alloc(2)
+      h.writeUInt16BE(b.length)
+      return Buffer.concat([h, b])
+    }
+    const writeU64 = (n) => {
+      const b = Buffer.alloc(8)
+      b.writeBigUInt64BE(n)
+      return b
+    }
+    const writeU32 = (n) => {
+      const b = Buffer.alloc(4)
+      b.writeUInt32BE(n)
+      return b
+    }
+
+    wss.on('connection', (socket) => {
+      socket.on('message', (data) => {
+        const buf = Buffer.from(data)
+        if ((buf[0] >> 4) !== 1) return
+        let off = 4
+        const skipStr = () => {
+          const len = buf.readUInt16BE(off)
+          off += 2
+          const s = buf.subarray(off, off + len).toString()
+          off += len
+          return s
+        }
+        skipStr(); skipStr(); skipStr()
+        off += 8
+        const clientPubB64 = skipStr()
+        const clientKey = createPublicKey({
+          format: 'der',
+          type: 'spki',
+          key: Buffer.concat([Buffer.from('302a300506032b656e032100', 'hex'), Buffer.from(clientPubB64, 'base64')]),
+        })
+        const secret = diffieHellman({ privateKey: serverKeys.privateKey, publicKey: clientKey }).toString('base64')
+        const aesKey = Buffer.from(createHash('md5').update(secret).digest('hex').slice(0, 16))
+        const iv = Buffer.from(salt).subarray(0, 16)
+        const connack = Buffer.concat([Buffer.from([4]), writeU64(1n), Buffer.from([1]), writeStr(serverPubRaw), writeStr(salt), writeU64(0n)])
+        socket.send(encodeWukongFrame(2, connack, 1))
+
+        const encrypt = (v) => {
+          const c = createCipheriv('aes-128-cbc', aesKey, iv)
+          return Buffer.concat([c.update(v, 'utf8'), c.final()]).toString('base64')
+        }
+        const messageId = 9007199254741234n
+        const messageSeq = 7
+        const clientNo = 'c_help_1'
+        const ts = Math.floor(Date.now() / 1000)
+        const fromUid = 'user_1'
+        const channelId = 'user_1'
+        const channelType = 1
+        const payload = encrypt(JSON.stringify({ type: 1, content: '/help' }))
+        const msgKey = createHash('md5').update(encrypt(`${messageId}${messageSeq}${clientNo}${ts}${fromUid}${channelId}${channelType}${payload}`)).digest('hex')
+        const recvBody = Buffer.concat([
+          Buffer.from([0]),
+          writeStr(msgKey),
+          writeStr(fromUid),
+          writeStr(channelId),
+          Buffer.from([channelType]),
+          writeU32(0),
+          writeStr(clientNo),
+          writeU64(messageId),
+          writeU32(messageSeq),
+          writeU32(ts),
+          Buffer.from(payload),
+        ])
+        socket.send(encodeWukongFrame(5, recvBody))
+      })
+    })
+
+    const dataDir = makeTempDir()
+    const vault = makeMemoryVault()
+    const { fetchImpl, calls } = makeFakeFetch()
+    const ctx = makeMockCtx(dataDir, { services: { credentials: vault } })
+
+    const supervisor = new BotSupervisor({
+      dataDir,
+      ctx,
+      credentials: vault,
+      fetchImpl: async (url, init = {}) => {
+        if (String(url).endsWith('/v1/bot/register')) {
+          return new Response(JSON.stringify({
+            robot_id: 'bot_user_1',
+            im_token: 'im_tok_rt',
+            ws_url: `ws://127.0.0.1:${port}`,
+          }), { status: 200, headers: { 'content-type': 'application/json' } })
+        }
+        return fetchImpl(url, init)
+      },
+      disableRealtime: false,
+      createDshHost: () => makeFakeDsh(),
+    })
+
+    await supervisor.createAccount({
+      revision: supervisor.registry.getServerConfig().revision,
+      account: { label: 'WS Bot', token: 'bf_ws_reply_token_1234', cwd: dataDir },
+    })
+    await supervisor.start()
+
+    // Wait up to 2s for /help reply to be sent via POST /v1/bot/sendMessage.
+    const deadline = Date.now() + 2000
+    while (Date.now() < deadline && !calls.some((c) => c.url.endsWith('/v1/bot/sendMessage'))) {
+      await new Promise((r) => setTimeout(r, 25))
+    }
+
+    const sendCalls = calls.filter((c) => c.url.endsWith('/v1/bot/sendMessage'))
+    assert.ok(sendCalls.length >= 1, 'Expected BotSupervisor to reply to /help received over WuKong WS')
+    assert.match(JSON.parse(sendCalls[0].body).payload.content, /\/help/)
+
+    await supervisor.stop()
+    await new Promise((r) => wss.close(r))
+  })
 })
