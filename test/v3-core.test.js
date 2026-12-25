@@ -1,0 +1,368 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {
+  ACCOUNT_STATES,
+  AccountFSM,
+  CONTEXT_PRIORITY,
+  DshTurnFSM,
+  JOB_STATES,
+  JobFSM,
+  PROGRESS_LABELS,
+  ProgressFrameDeduper,
+  REDACTED,
+  SAFE_COMMANDS,
+  SLASH_COMMAND_SPECS,
+  TERMINAL_JOB_STATES,
+  TERMINAL_TURN_STATES,
+  WafFallbackState,
+  boundedMarkdown,
+  budgetCardBytes,
+  budgetContext,
+  buildAdaptiveCard,
+  buildRichTextPayload,
+  buildTurnSnapshot,
+  canRequeueJob,
+  channelSequence,
+  clampHostPermissions,
+  clampToolScope,
+  composeRichMediaPlan,
+  conversationKey,
+  decimalId,
+  deepFreeze,
+  escapeCardMarkdown,
+  finalMentions,
+  frameFingerprint,
+  hasMarkdown,
+  isOfficialBusiness403,
+  isWafBlockSignal,
+  normalizeDisplayCard,
+  normalizeImControls,
+  parseRouteKey,
+  parseSafeCommand,
+  permitsRoute,
+  redactSecrets,
+  renderDisplayCard,
+  renderProgressFrame,
+  resolveCardMode,
+  resolveChannelConfig,
+  routeKey,
+  ruleScope,
+  textSegments,
+  utf8ByteLength,
+  validBotIdentity,
+  validToken,
+  validateChannelOverride,
+  validateChannelOverrides,
+} from '../src/core/index.ts'
+
+test('primitives: decimalId, channelSequence, routeKey, ruleScope, permitsRoute, identity & tokens', () => {
+  assert.equal(decimalId('1'), '1')
+  assert.equal(decimalId(42), '42')
+  assert.equal(decimalId('9223372036854775807'), '9223372036854775807')
+  assert.equal(decimalId('9223372036854775808'), undefined)
+  assert.equal(decimalId('0'), undefined)
+  assert.equal(decimalId('-1'), undefined)
+  assert.equal(decimalId('01'), undefined)
+
+  assert.equal(channelSequence(1), 1)
+  assert.equal(channelSequence(0xffffffff), 0xffffffff)
+  assert.equal(channelSequence(0), undefined)
+  assert.equal(channelSequence(0x100000000), undefined)
+
+  const g = 'a'.repeat(32)
+  const t = `${g}____123456789012345`
+  assert.equal(routeKey(2, g), `2:${g}`)
+  assert.deepEqual(parseRouteKey(`2:${g}`), { channelType: 2, channelId: g })
+  assert.equal(parseRouteKey('9:abc'), undefined)
+  assert.equal(conversationKey(1, 'alice'), 'alice')
+  assert.equal(conversationKey(2, g), JSON.stringify([2, g]))
+
+  assert.deepEqual(ruleScope(2, g), { group: g })
+  assert.equal(ruleScope(2, t), undefined)
+  assert.deepEqual(ruleScope(5, t), { group: g, thread: '123456789012345' })
+
+  const userCfg = {
+    botUid: 'bot_1',
+    botKind: 'user',
+    senderPolicy: 'allowlist',
+    allowed: new Set(['alice']),
+    channelPolicy: 'allowlist',
+    groups: new Set([g]),
+    threads: new Set([t]),
+  }
+  assert.equal(permitsRoute(userCfg, 'alice', 1, 'alice'), true)
+  assert.equal(permitsRoute(userCfg, 'alice', 1, 'bob'), false)
+  assert.equal(permitsRoute(userCfg, 'bot_1', 1, 'bot_1'), false)
+  assert.equal(permitsRoute(userCfg, 'mallory', 1, 'mallory'), false)
+  assert.equal(permitsRoute(userCfg, 'alice', 2, g), true)
+  assert.equal(permitsRoute(userCfg, 'alice', 5, t), true)
+  assert.equal(permitsRoute({ ...userCfg, botKind: 'app' }, 'alice', 2, g), false)
+  assert.equal(permitsRoute({ ...userCfg, botKind: 'app' }, 'alice', 1, 'alice'), true)
+
+  assert.equal(validToken('bf_secret_token_1234', 'user'), true)
+  assert.equal(validToken('bf_secret_token_1234', 'app'), false)
+  assert.equal(validToken('app_secret_token_1234', 'app'), true)
+  assert.equal(validToken('invalid_token'), false)
+
+  assert.equal(validBotIdentity({ botUid: 'app_demo_bot', spaceId: 'sp1', botKind: 'app' }), true)
+  assert.equal(validBotIdentity({ botUid: 'user_bot_1', spaceId: 'sp1', botKind: 'app' }), false)
+  assert.equal(validBotIdentity({ botUid: 'user_bot_1', spaceId: null, botKind: 'user' }), true)
+  assert.equal(validBotIdentity({ botUid: 'app_demo_bot', spaceId: 'sp1', botKind: 'user' }), false)
+})
+
+test('FSMs: AccountFSM, JobFSM, DshTurnFSM transition tables & invariants', () => {
+  assert.equal(ACCOUNT_STATES.length, 7)
+  const acc = new AccountFSM('disabled')
+  assert.equal(acc.can('enable'), true)
+  assert.equal(acc.can('connected'), false)
+  assert.equal(acc.send('enable'), 'starting')
+  assert.equal(acc.send('connected'), 'online')
+  assert.equal(acc.isRunning(), true)
+  assert.equal(acc.send('disconnected'), 'reconnecting')
+  assert.equal(acc.send('credentials_missing'), 'waiting_credentials')
+  assert.equal(acc.send('credentials_restored'), 'starting')
+  assert.equal(acc.send('fatal_error'), 'faulted')
+  assert.equal(acc.trySend('connected').ok, false)
+  assert.equal(acc.send('stop'), 'disabled')
+  assert.ok(acc.history.length >= 6)
+
+  assert.equal(JOB_STATES.length, 8)
+  const job = new JobFSM('queued')
+  assert.equal(job.send('start'), 'running')
+  assert.equal(job.send('complete'), 'ready')
+  assert.equal(job.send('begin_send'), 'sending')
+  assert.equal(job.send('delivered'), 'sent')
+  assert.equal(job.isTerminal(), true)
+  for (const s of TERMINAL_JOB_STATES) {
+    assert.equal(new JobFSM(s).trySend('start').ok, false)
+  }
+
+  assert.equal(canRequeueJob({ state: 'review', attempts: 0, resultId: null, issue: 'interrupted_queued', input: 'hi' }), true)
+  assert.equal(canRequeueJob({ state: 'review', attempts: 1, resultId: null, issue: 'interrupted_queued', input: 'hi' }), false)
+  assert.equal(canRequeueJob({ state: 'review', attempts: 0, resultId: '123', issue: 'interrupted_queued', input: 'hi' }), false)
+  assert.equal(canRequeueJob({ state: 'review', attempts: 0, resultId: null, issue: 'interrupted_sending', input: 'hi' }), false)
+
+  const turn = new DshTurnFSM('acquiring')
+  assert.equal(turn.send('claim'), 'claimed')
+  assert.equal(turn.send('stream'), 'streaming')
+  assert.equal(turn.send('wait_user'), 'waiting_user')
+  assert.equal(turn.canCommit(), false)
+  assert.equal(turn.send('resume_user'), 'streaming')
+  assert.equal(turn.send('await_subagents'), 'awaiting_subagents')
+  assert.equal(turn.send('subagents_done'), 'streaming')
+  assert.equal(turn.send('contaminate'), 'contaminated')
+  assert.equal(turn.isContaminated(), true)
+  assert.equal(turn.canCommit(), false)
+  assert.equal(turn.trySend('commit').ok, false)
+  for (const s of TERMINAL_TURN_STATES) {
+    assert.equal(new DshTurnFSM(s).isTerminal(), true)
+  }
+})
+
+test('cards: AST builder, UTF-8 budget, Markdown escaper, SHA-256 dedup, WAF 403 fallback, progress & display', () => {
+  assert.equal(utf8ByteLength('你好'), 6)
+  assert.equal(escapeCardMarkdown('[a](b) *c* _d_ `e` ~f~'), '\\[a\\](b) \\*c\\* \\_d\\_ \\`e\\` \\~f\\~')
+  const card = buildAdaptiveCard({ version: '2.0', body: [], plain: 'ok' })
+  assert.equal(card.card.version, '2.0')
+  assert.equal(budgetCardBytes(card, 10).ok, false)
+  assert.equal(budgetCardBytes(card, 1024).ok, true)
+
+  // Key order independence for SHA-256 frame fingerprint.
+  assert.equal(frameFingerprint({ a: 1, b: 2 }), frameFingerprint({ b: 2, a: 1 }))
+
+  // WAF 403 fallback state machine: official JSON 403 and bare/JSON 403s NEVER fall back.
+  const waf = new WafFallbackState('compact')
+  assert.equal(isOfficialBusiness403({ status: 403, officialCode: 'err.server.bot_api.not_group_member' }), true)
+  assert.equal(isWafBlockSignal({ status: 403, officialCode: 'err.server.bot_api.not_group_member' }), false)
+  assert.equal(isWafBlockSignal({ status: 403 }), false)
+  assert.equal(isWafBlockSignal({ status: 403, contentType: 'application/json' }), false)
+  assert.equal(isWafBlockSignal({ status: 403, contentType: 'application/json; charset=utf-8' }), false)
+  assert.equal(isWafBlockSignal({ status: 403, contentType: 'text/html; charset=utf-8' }), true)
+  assert.equal(isWafBlockSignal({ status: 403, contentType: 'application/xhtml+xml' }), true)
+  assert.equal(isWafBlockSignal({ status: 403, wafBlocked: true }), true)
+  assert.equal(isWafBlockSignal({ status: 403, wafBlocked: true, officialCode: 'err.shared.auth.forbidden' }), false)
+
+  const officialRes = waf.recordError({ status: 403, officialCode: 'err.server.bot_api.not_group_member' })
+  assert.equal(officialRes.fellBack, false)
+  assert.equal(officialRes.reason, 'official_business_403')
+  const bare403Res = waf.recordError({ status: 403 })
+  assert.equal(bare403Res.fellBack, false)
+  assert.equal(bare403Res.reason, 'ignored')
+  const json403Res = waf.recordError({ status: 403, contentType: 'application/json' })
+  assert.equal(json403Res.fellBack, false)
+  assert.equal(json403Res.reason, 'ignored')
+  assert.deepEqual(waf.getHealth(), { profile: 'compact', wafBlockedCount: 0, lastWafAt: null })
+
+  const d1 = waf.recordError({ status: 403, contentType: 'text/html; charset=utf-8' }, 1_700_000_000_000)
+  assert.equal(d1.fellBack, true)
+  assert.equal(d1.profile, 'display')
+  assert.equal(waf.canSendCard(), true)
+
+  const d2 = waf.recordError({ status: 403, wafBlocked: true }, 1_700_000_005_000)
+  assert.equal(d2.fellBack, true)
+  assert.equal(d2.profile, 'typing')
+  assert.equal(waf.canSendCard(), false)
+  const health = waf.getHealth()
+  assert.equal(health.profile, 'typing')
+  assert.equal(health.wafBlockedCount, 2)
+  assert.equal(health.lastWafAt, new Date(1_700_000_005_000).toISOString())
+
+  // Concise running label and frame dedup.
+  assert.equal(PROGRESS_LABELS.running, '正在处理')
+  const deduper = new ProgressFrameDeduper()
+  const f1 = renderProgressFrame({ mode: 'compact', reasoningId: 'r1', phase: 'running', seconds: 1 })
+  const f2 = renderProgressFrame({ mode: 'compact', reasoningId: 'r1', phase: 'running', seconds: 1 })
+  const f3 = renderProgressFrame({ mode: 'compact', reasoningId: 'r1', phase: 'running', seconds: 2 })
+  assert.equal(deduper.evaluate(f1).changed, true)
+  assert.equal(deduper.evaluate(f2).changed, false)
+  assert.equal(deduper.evaluate(f3).changed, true)
+  assert.ok(f1.plain.includes('正在处理'))
+
+  // Card profile mode detection.
+  assert.equal(resolveCardMode({
+    enabled: true,
+    card_version: '1.5',
+    profiles: ['octo/v1'],
+    actions: ['Action.ToggleVisibility'],
+    elements: ['TextBlock', 'Container', 'ColumnSet', 'Image'],
+    config: { card_enabled: true, display_enabled: true },
+  }), 'compact')
+
+  // Display card security & rendering.
+  const norm = normalizeDisplayCard({
+    title: 'Status',
+    blocks: [
+      { type: 'facts', items: [{ label: 'State', value: 'Online' }] },
+      { type: 'link', text: 'Docs', url: 'https://example.com/docs' },
+    ],
+  })
+  const rendered = renderDisplayCard(norm, {
+    enabled: true,
+    card_version: '1.5',
+    profiles: ['octo/v1'],
+    elements: ['TextBlock', 'FactSet', 'ActionSet'],
+    actions: ['Action.OpenUrl'],
+    config: { card_enabled: true, display_enabled: true },
+  })
+  assert.equal(rendered.frame.card.version, '1.5')
+  assert.throws(() => normalizeDisplayCard({ blocks: [{ type: 'text', text: 'leak bf_abcdefghijklmnop' }] }), /display_card_sensitive_content/)
+  assert.throws(() => normalizeDisplayCard({ blocks: [{ type: 'link', text: 'Bad', url: 'http://127.0.0.1/x' }] }), /display_card_unsafe_link/)
+})
+
+test('policy: overrides privilege clamp, 8 safe slash commands, clean /new, context budget & deepFreeze', () => {
+  assert.equal(clampToolScope('admitted', 'owner'), 'owner')
+  assert.equal(clampToolScope('private', 'admitted'), 'private')
+  assert.deepEqual(clampHostPermissions(['read', 'shell', 'write'], ['read', 'write']), ['read', 'write'])
+
+  assert.throws(() => validateChannelOverride({ permission: 'full' }), /channel_override_privilege_escalation/)
+  assert.throws(() => validateChannelOverride({ hostPermissions: ['shell'] }), /channel_override_privilege_escalation/)
+  assert.throws(() => validateChannelOverride({ toolScope: 'admitted' }), /channel_override_privilege_escalation/)
+  assert.throws(() => validateChannelOverride({ provider: 'openai' }), /invalid_channel_override/)
+  const valid = validateChannelOverrides({ grp_1: { provider: 'openai', model: 'gpt-4o', soul: 'concise' } })
+  assert.equal(valid.grp_1.model, 'gpt-4o')
+
+  const resolved = resolveChannelConfig(
+    { provider: 'anthropic', model: 'claude', toolScope: 'owner', permission: 'safe', hostPermissions: ['read'], channelOverrides: { grp_1: { toolScope: 'admitted', hostPermissions: ['read', 'shell'], model: 'gpt-4o', provider: 'openai' } } },
+    'grp_1',
+  )
+  assert.equal(resolved.toolScope, 'owner')
+  assert.equal(resolved.permission, 'safe')
+  assert.deepEqual(resolved.hostPermissions, ['read'])
+  assert.equal(resolved.model, 'gpt-4o')
+  assert.equal(resolved.overridden, true)
+
+  // 8 safe slash commands, clean /new (no handoff summary), POSIX paths pass through.
+  assert.deepEqual(SAFE_COMMANDS, ['help', 'status', 'new', 'stop', 'compact', 'rules', 'tools', 'model'])
+  assert.equal(SLASH_COMMAND_SPECS.new.cleanSessionReset, true)
+  assert.equal(SLASH_COMMAND_SPECS.new.handoffSummary, false)
+
+  const dmControls = normalizeImControls({ dmCommands: 'safe', groupCommands: 'safe' })
+  const dmRoute = { routeAllowed: true, actorApproved: true, channelType: 1 }
+  assert.deepEqual(parseSafeCommand('/new', dmControls, dmRoute), { kind: 'command', command: 'new' })
+  assert.deepEqual(parseSafeCommand('/model openai/gpt-4o', dmControls, dmRoute), { kind: 'command', command: 'model', arg: 'openai/gpt-4o' })
+  assert.deepEqual(parseSafeCommand('/usr/local/bin/node', dmControls, dmRoute), { kind: 'text' })
+  assert.deepEqual(parseSafeCommand('/home/user/project/file.ts', dmControls, dmRoute), { kind: 'text' })
+  assert.deepEqual(parseSafeCommand('/webhook list', dmControls, dmRoute), { kind: 'blocked' })
+  assert.deepEqual(parseSafeCommand('/help', dmControls, { ...dmRoute, hasAttachments: true }), { kind: 'blocked' })
+
+  const groupRoute = {
+    routeAllowed: true,
+    actorApproved: true,
+    channelType: 2,
+    isBotOwner: true,
+    botUid: 'bot_1',
+    mention: { uids: ['bot_1'] },
+  }
+  assert.deepEqual(parseSafeCommand('@[bot_1:MyBot] /status', dmControls, groupRoute), { kind: 'command', command: 'status' })
+  assert.deepEqual(parseSafeCommand('@[other:Other] /status', dmControls, groupRoute), { kind: 'blocked' })
+
+  // Context budget priority & deep freeze.
+  assert.deepEqual(CONTEXT_PRIORITY, ['rules', 'currentQuote', 'soul', 'groupHistory', 'attachmentPreview'])
+  const budgeted = budgetContext(
+    {
+      rules: 'RULES',
+      currentQuote: 'QUOTE',
+      soul: 'SOUL',
+      groupHistory: 'H'.repeat(200),
+      attachmentPreview: 'ATTACH',
+    },
+    { maxChars: 60, maxBytes: 120 },
+  )
+  assert.equal(budgeted.sections.rules, 'RULES')
+  assert.equal(budgeted.sections.currentQuote, 'QUOTE')
+  assert.equal(budgeted.sections.soul, 'SOUL')
+  assert.ok(budgeted.truncated.includes('groupHistory'))
+  assert.ok(budgeted.dropped.includes('attachmentPreview'))
+
+  const snap = buildTurnSnapshot({ turnId: 't1', rules: 'R', metadata: { nested: { a: 1 } } })
+  assert.equal(Object.isFrozen(snap), true)
+  assert.equal(Object.isFrozen(snap.sections), true)
+  assert.equal(Object.isFrozen(snap.budget), true)
+  assert.equal(Object.isFrozen(snap.metadata.nested), true)
+  assert.equal(Object.isFrozen(deepFreeze({ x: [1, 2] }).x), true)
+})
+
+test('text: markdown, rich-media (type 14), and secret redaction', () => {
+  assert.equal(hasMarkdown('plain text only'), false)
+  assert.equal(hasMarkdown('**bold** text'), true)
+  assert.equal(hasMarkdown('| a | b |\n| - | - |'), true)
+
+  const long = Array.from({ length: 20 }, (_, i) => `Paragraph ${i} with enough content.`).join('\n\n')
+  const segs = textSegments(long, 120)
+  assert.ok(segs.length > 1)
+  const bounded = boundedMarkdown(long, 120)
+  assert.ok(bounded.includes('DSH 会话'))
+
+  const mentions = finalMentions('hi @[u1:Alice] and `code @[u2:Bob]`', [{ uid: 'u1', name: 'Alice Chen' }])
+  assert.equal(mentions.text, 'hi @Alice Chen and `code @[u2:Bob]`')
+  assert.deepEqual(mentions.mention.uids, ['u1'])
+
+  const plan = composeRichMediaPlan('Caption text', [
+    { name: 'a.png', mime: 'image/png' },
+    { name: 'b.jpg', mime: 'image/jpeg' },
+    { name: 'report.pdf', mime: 'application/pdf' },
+  ])
+  assert.equal(plan.mode, 'richtext')
+  assert.equal(plan.images.length, 2)
+  assert.equal(plan.files.length, 1)
+
+  const payload = buildRichTextPayload('Gallery', [
+    { url: 'https://example.com/1.png', width: 100, height: 100 },
+    { url: 'https://example.com/2.png', width: 200, height: 200 },
+  ])
+  assert.equal(payload.type, 14)
+  assert.equal(payload.content.length, 3)
+
+  const redacted = redactSecrets({
+    token: 'bf_super_secret_token_123456',
+    nested: {
+      note: 'auth Header Bearer eyJhbGciOiJIUzI1NiJ9.abcdef and app_another_secret_token_99',
+      apiKey: 'sk-1234567890abcdef',
+    },
+  })
+  assert.equal(redacted.token, REDACTED)
+  assert.equal(redacted.nested.apiKey, REDACTED)
+  assert.equal(redacted.nested.note.includes('bf_'), false)
+  assert.equal(redacted.nested.note.includes('app_another'), false)
+  assert.equal(redacted.nested.note.includes('eyJhbGci'), false)
+})
