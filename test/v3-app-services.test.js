@@ -1293,4 +1293,78 @@ describe('v3 app services integration', () => {
     await supervisor.stop()
     await new Promise((r) => wss.close(r))
   })
+
+  it('options() iterates llm.listProviders() + listModels(provider) and prefers agentPresets.list()', async () => {
+    const dir = makeTempDir()
+    const vault = makeMemoryVault()
+    const { fetchImpl } = makeFakeFetch()
+    const llm = {
+      listProviders: () => [{ id: 'zai-coding-cn' }, { id: 'broken-provider' }, { id: 'deepseek' }],
+      listModels: async (provider) => {
+        if (provider === 'broken-provider') throw new Error('provider_down')
+        if (provider === 'zai-coding-cn') {
+          return [
+            { provider: 'zai-coding-cn', id: 'glm-5.3-flash', name: 'GLM 5.3 Flash' },
+            { provider: 'zai-coding-cn', id: 'glm-5.3-flash', name: 'GLM 5.3 Flash dup' },
+          ]
+        }
+        return [{ provider: 'deepseek', id: 'deepseek-chat', name: 'DeepSeek Chat' }]
+      },
+    }
+    const ctx = makeMockCtx(dir, {
+      services: { credentials: vault, llm },
+      extra: {
+        agentPresets: {
+          defaultId: 'standard',
+          mount: async () => {},
+          list: async () => [
+            { id: 'standard', name: 'Standard' },
+            { id: 'minimal', name: 'Minimal' },
+            { id: 'octo-text', name: 'Legacy' },
+          ],
+        },
+      },
+    })
+    const registryDb = new RegistryDb(join(dir, 'registry.sqlite'))
+    const registry = new AccountRegistryService({ registry: registryDb, ctx, credentials: vault, fetchImpl, defaultCwd: dir })
+
+    const opts = await registry.options()
+    assert.deepEqual(opts.models.map((m) => `${m.provider}/${m.model}`), [
+      'zai-coding-cn/glm-5.3-flash',
+      'deepseek/deepseek-chat',
+    ])
+    assert.deepEqual(opts.agentPresets, [
+      { id: 'standard', label: 'Standard', isDefault: true },
+      { id: 'minimal', label: 'Minimal', isDefault: false },
+    ])
+
+    registryDb.close()
+  })
+
+  it('RuntimeDb.requeueReviewJob allows session_open_failed with cause when unexecuted, refuses executed/ambiguous issues', () => {
+    const dir = makeTempDir()
+    const store = new RuntimeDb(join(dir, 'runtime.sqlite'), 'bot_rq_test')
+
+    store.addJob('m1', { messageId: 'm1', sender: 'u1', text: 'hi', channelType: 1, channelId: 'u1', ambient: false }, 1000)
+    store.reviewJob(1, 'session_open_failed: session "session-abc" already exists')
+
+    store.addJob('m2', { messageId: 'm2', sender: 'u1', text: 'hi', channelType: 1, channelId: 'u1', ambient: false }, 1001)
+    store.reviewJob(2, 'send_unconfirmed: timeout')
+
+    store.addJob('m3', { messageId: 'm3', sender: 'u1', text: 'hi', channelType: 1, channelId: 'u1', ambient: false }, 1002)
+    store.reviewJob(3, 'session_turn_failed: unknown error')
+
+    const list = store.listReviewJobs()
+    const bySeq = new Map(list.map((r) => [r.seq, r]))
+    assert.equal(bySeq.get(1).canRequeue, true)
+    assert.equal(bySeq.get(2).canRequeue, false)
+    assert.equal(bySeq.get(3).canRequeue, false)
+
+    assert.equal(store.requeueReviewJob(1).ok, true)
+    assert.equal(store.getJob(1).state, 'queued')
+    assert.equal(store.requeueReviewJob(2).ok, false)
+    assert.equal(store.requeueReviewJob(3).ok, false)
+
+    store.close()
+  })
 })

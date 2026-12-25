@@ -127,7 +127,8 @@ function isRequeueEligible(row: {
   if (row.state !== 'review') return { eligible: false, reason: 'not_in_review' }
   if (row.result_id !== null && row.result_id !== '') return { eligible: false, reason: 'already_sent' }
   if ((row.attempts ?? 0) > 0) return { eligible: false, reason: 'already_attempted' }
-  if (!row.issue || !UNEXECUTED_REVIEW_ISSUES.has(row.issue)) {
+  const baseIssue = row.issue ? row.issue.split(':')[0]!.trim() : ''
+  if (!baseIssue || !UNEXECUTED_REVIEW_ISSUES.has(baseIssue)) {
     return { eligible: false, reason: 'ambiguous_or_executed_issue' }
   }
   if (typeof row.input !== 'string' || row.input.length === 0) {

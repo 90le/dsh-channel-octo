@@ -54,6 +54,7 @@ export interface DshRuntimeServices {
     defaultId?: string
     mount(scoped: unknown, preset: string): Promise<void>
     composedPreset?(scoped: unknown): string | undefined
+    list?(): Promise<Array<{ id?: string; name?: string; description?: string; order?: number; broken?: unknown }>>
     compositionInventory?(): Promise<Array<{ id?: string; presetId?: string; name?: string; label?: string; broken?: boolean; isDefault?: boolean }>>
   }
   sessions?: {

@@ -50,6 +50,7 @@ export const UNEXECUTED_REVIEW_ISSUES: ReadonlySet<string> = new Set([
   'never_started',
   'pre_send_error',
   'queued_timeout',
+  'session_open_failed',
 ])
 
 export const JOB_TRANSITIONS: JobTransitionTable = Object.freeze({
@@ -120,8 +121,11 @@ export function canRequeueJob(candidate: RequeueCandidate): boolean {
   if (candidate.state !== 'review') return false
   if (candidate.attempts !== 0) return false
   if (candidate.resultId !== undefined && candidate.resultId !== null && candidate.resultId !== '') return false
-  if (candidate.issue !== undefined && candidate.issue !== null && !UNEXECUTED_REVIEW_ISSUES.has(candidate.issue)) {
-    return false
+  if (candidate.issue !== undefined && candidate.issue !== null) {
+    const baseIssue = candidate.issue.split(':')[0]!.trim()
+    if (!UNEXECUTED_REVIEW_ISSUES.has(baseIssue)) {
+      return false
+    }
   }
   if (candidate.input !== undefined && (typeof candidate.input !== 'string' || candidate.input.length === 0)) {
     return false

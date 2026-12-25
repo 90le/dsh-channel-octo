@@ -474,23 +474,49 @@ export class AccountRegistryService {
     const policies: AccountOptionsResponse['policies'] = []
 
     const llm = this.#ctx?.get?.('llm') as {
-      listProviders?: () => Promise<Array<{ id?: string; name?: string }>> | Array<{ id?: string; name?: string }>
+      listProviders?: () => Promise<Array<{ id?: string; name?: string } | string>> | Array<{ id?: string; name?: string } | string>
       listModels?: (provider?: string) => Promise<Array<{ id?: string; model?: string; provider?: string; label?: string; name?: string; reasoningEfforts?: string[] }>> | Array<{ id?: string; model?: string; provider?: string; label?: string; name?: string; reasoningEfforts?: string[] }>
     } | undefined
 
-    if (typeof llm?.listModels === 'function') {
+    const seenModels = new Set<string>()
+    const addModel = (item: { id?: string; model?: string; provider?: string; label?: string; name?: string; reasoningEfforts?: string[] }, fallbackProvider?: string): void => {
+      const provider = typeof item.provider === 'string' && item.provider ? item.provider : (fallbackProvider ?? '')
+      const model = typeof item.model === 'string' && item.model ? item.model : (typeof item.id === 'string' ? item.id : '')
+      if (!provider || !model) return
+      const key = `${provider}/${model}`
+      if (seenModels.has(key)) return
+      seenModels.add(key)
+      models.push({
+        provider,
+        model,
+        label: typeof item.label === 'string' && item.label ? item.label : (typeof item.name === 'string' && item.name ? item.name : model),
+        reasoningEfforts: Array.isArray(item.reasoningEfforts) ? item.reasoningEfforts : [],
+      })
+    }
+
+    if (typeof llm?.listProviders === 'function' && typeof llm?.listModels === 'function') {
+      try {
+        const providers = await llm.listProviders()
+        for (const entry of providers ?? []) {
+          const pid = typeof entry === 'string' ? entry : (typeof entry?.id === 'string' ? entry.id : '')
+          if (!pid) continue
+          try {
+            const listed = await llm.listModels(pid)
+            for (const item of listed ?? []) {
+              addModel(item, pid)
+            }
+          } catch {
+            // Skip broken provider so other providers remain selectable.
+          }
+        }
+      } catch {
+        // Degrade cleanly if host catalog fails.
+      }
+    } else if (typeof llm?.listModels === 'function') {
       try {
         const listed = await llm.listModels()
         for (const item of listed ?? []) {
-          const provider = typeof item.provider === 'string' ? item.provider : ''
-          const model = typeof item.model === 'string' ? item.model : (typeof item.id === 'string' ? item.id : '')
-          if (!provider || !model) continue
-          models.push({
-            provider,
-            model,
-            label: typeof item.label === 'string' ? item.label : (typeof item.name === 'string' ? item.name : model),
-            reasoningEfforts: Array.isArray(item.reasoningEfforts) ? item.reasoningEfforts : [],
-          })
+          addModel(item)
         }
       } catch {
         // Degrade cleanly if host catalog fails.
@@ -508,7 +534,25 @@ export class AccountRegistryService {
       }
     }
 
-    if (typeof this.#ctx?.agentPresets?.compositionInventory === 'function') {
+    const defaultPresetId = this.#ctx?.agentPresets?.defaultId && this.#ctx.agentPresets.defaultId !== 'octo-text'
+      ? this.#ctx.agentPresets.defaultId
+      : 'standard'
+    if (typeof this.#ctx?.agentPresets?.list === 'function') {
+      try {
+        const listed = await this.#ctx.agentPresets.list()
+        for (const item of listed ?? []) {
+          const id = item.id ?? ''
+          if (!id || id === 'octo-text') continue
+          agentPresets.push({
+            id,
+            label: typeof item.name === 'string' && item.name ? item.name : id,
+            isDefault: id === defaultPresetId,
+          })
+        }
+      } catch {
+        // Degrade cleanly.
+      }
+    } else if (typeof this.#ctx?.agentPresets?.compositionInventory === 'function') {
       try {
         const inv = await this.#ctx.agentPresets.compositionInventory()
         for (const item of inv ?? []) {
@@ -525,10 +569,7 @@ export class AccountRegistryService {
       }
     }
     if (agentPresets.length === 0) {
-      const defaultId = this.#ctx?.agentPresets?.defaultId && this.#ctx.agentPresets.defaultId !== 'octo-text'
-        ? this.#ctx.agentPresets.defaultId
-        : 'standard'
-      agentPresets.push({ id: defaultId, label: defaultId, isDefault: true })
+      agentPresets.push({ id: defaultPresetId, label: defaultPresetId, isDefault: true })
     }
 
     const wsRegistry = this.#ctx?.get?.('workspaceRegistry') as {
