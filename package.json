@@ -7,7 +7,7 @@
   "type": "module",
   "engines": {
     "node": "^24.0.0 || ^26.0.0",
-    "dsh": ">=0.2.1-rc.5"
+    "dsh": ">=0.3.0"
   },
   "main": "./src/index.js",
   "exports": {
@@ -43,11 +43,22 @@
   },
   "scripts": {
     "test": "node --test",
+    "test:v3": "node --test test/v3-*.test.js",
+    "typecheck": "tsc --noEmit",
+    "build:v3": "node scripts/build-v3.mjs",
+    "check:v3": "node scripts/check-v3-gates.mjs",
     "bench": "node scripts/bench.mjs",
     "smoke:web": "node scripts/smoke-web.mjs"
   },
   "dependencies": {
     "mdast-util-from-markdown": "2.1.0",
     "ws": "8.22.2"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@types/react": "^19.0.0",
+    "@types/ws": "^8.5.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.8.0"
   }
 }

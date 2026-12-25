@@ -1,0 +1,17 @@
+/* Single source of truth for Octo Studio v3 design tokens (light & dark via DSH aliases). */
+.dsho-v3-studio {
+  --dsho-edge: var(--dsw-alias-border-l3, color-mix(in srgb, currentColor 14%, transparent));
+  --dsho-surface: var(--dsw-alias-bg-layer-1, Canvas);
+  --dsho-soft: var(--dsw-alias-bg-layer-2, Canvas);
+  --dsho-muted: var(--dsw-alias-text-l2, color-mix(in srgb, currentColor 68%, transparent));
+  --dsho-row: color-mix(in srgb, currentColor 5%, transparent);
+  --dsho-accent: var(--dsw-alias-brand-primary, #3471d4);
+  --dsho-good: var(--dsw-alias-text-success, #27764f);
+  --dsho-warn: var(--dsw-alias-text-warning, #a05a15);
+  --dsho-bad: var(--dsw-alias-text-error, #b13c39);
+  box-sizing: border-box;
+  height: 100%;
+  overflow-y: auto;
+  color: inherit;
+  font: inherit;
+}
