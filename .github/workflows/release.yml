@@ -38,8 +38,14 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Verify architecture DAG acyclicity
-        run: node --test test/architecture-dag.test.js
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Build v3 bundles
+        run: npm run build
+
+      - name: Verify architecture gates (cycles, layers, orphans)
+        run: npm run check:gates
 
       - name: Run full test suite
         run: npm test
