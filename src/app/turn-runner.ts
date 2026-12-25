@@ -1,0 +1,931 @@
+/**
+ * Full turn execution orchestrator wiring:
+ *   - RuntimeDb (SQLite job & session state)
+ *   - OctoClient (tiered cache, live admission, messaging, progress cards, voice)
+ *   - ChannelApi (declarative scoped tools)
+ *   - DshHost (native sessions, compaction, STT fallback, turn isolation)
+ *   - WafFallbackState (compact -> display -> typing, never on official JSON 403)
+ *   - QuestionBridge (synchronous interactive questions, no deferred forms/OBO)
+ *   - AccountTelemetry (rolling 24h KPIs including turnsTotal & wafBlocks)
+ */
+import { randomUUID } from 'node:crypto'
+import type {
+  AccountRecord,
+  ChannelType,
+  OctoCardHealth,
+  SlashCommand,
+} from '../contracts/index.ts'
+import {
+  DshTurnFSM,
+  PROGRESS_LABELS,
+  ProgressFrameDeduper,
+  WafFallbackState,
+  boundedMarkdown,
+  buildRichTextPayload,
+  composeRichMediaPlan,
+  conversationKey,
+  finalMentions,
+  parseSafeCommand,
+  progressToolLabel,
+  renderProgressFrame,
+  resolveChannelConfig,
+  textSegments,
+  validateChannelOverride,
+  type WafErrorLike,
+} from '../core/index.ts'
+import type { ChannelApi } from '../infra/channel-api/index.ts'
+import {
+  QuestionBridge,
+  readDeliverable,
+  type DshHost,
+  type QuestionCardBinding,
+} from '../infra/dsh/index.ts'
+import {
+  OctoError,
+  downloadAttachment,
+  isWafBlocked,
+  officialApiErrorCode,
+  prepareAttachment,
+  type NormalizedAttachment,
+  type OctoBotConfig,
+  type OctoClient,
+  type RuleDocument,
+} from '../infra/octo/index.ts'
+import type { JobRow, RuntimeDb } from '../infra/sqlite/index.ts'
+import type { AccountTelemetry } from './telemetry.ts'
+
+export interface TurnRunnerOptions {
+  readonly accountId: string
+  readonly getAccount: () => AccountRecord
+  readonly getBotConfig: () => OctoBotConfig
+  readonly getApiBase: () => string
+  readonly getToken: () => string
+  readonly store: RuntimeDb
+  readonly api: OctoClient
+  readonly channelApi: ChannelApi
+  readonly dsh: DshHost
+  readonly telemetry: AccountTelemetry
+  readonly ownerUid?: string
+  readonly fetchImpl?: typeof fetch
+  readonly onCardOpened?: (messageId: string) => void
+  readonly onCardClosed?: (messageId: string) => void
+  readonly onMetricsChanged?: () => void
+  readonly onConversationChanged?: (sessionId: string, route: { channelType: ChannelType; channelId: string; state: string }) => void
+  readonly onReviewChanged?: (reviewCount: number) => void
+  readonly now?: () => number
+  readonly log?: (event: string) => void
+}
+
+interface ParsedJobMetadata {
+  readonly command?: SlashCommand
+  readonly commandArg?: string
+  readonly quoteId?: string
+  readonly attachments?: readonly NormalizedAttachment[]
+  readonly directoryRecovery?: unknown
+}
+
+function parseJobMetadata(raw: string | null): ParsedJobMetadata {
+  if (!raw) return {}
+  try {
+    const parsed = JSON.parse(raw) as unknown
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
+    return parsed as ParsedJobMetadata
+  } catch {
+    return {}
+  }
+}
+
+function toWafErrorLike(error: unknown): WafErrorLike {
+  if (!error || typeof error !== 'object') return {}
+  const status = 'status' in error && typeof (error as { status?: unknown }).status === 'number'
+    ? (error as { status: number }).status
+    : undefined
+  const officialCode = officialApiErrorCode(error)
+    ?? ('officialCode' in error && typeof (error as { officialCode?: unknown }).officialCode === 'string'
+      ? (error as { officialCode: string }).officialCode
+      : undefined)
+  const contentType = 'contentType' in error && typeof (error as { contentType?: unknown }).contentType === 'string'
+    ? (error as { contentType: string }).contentType
+    : undefined
+  const explicitWaf = isWafBlocked(error)
+    || ('wafBlocked' in error && (error as { wafBlocked?: unknown }).wafBlocked === true)
+  return {
+    ...(status !== undefined ? { status } : {}),
+    ...(officialCode !== undefined ? { officialCode } : {}),
+    ...(officialCode !== undefined ? { isOfficial: true } : {}),
+    ...(contentType !== undefined ? { contentType } : {}),
+    ...(explicitWaf ? { wafBlocked: true } : {}),
+  }
+}
+
+const SAFE_COMMAND_HELP = [
+  '可用指令（v3.0 安全指令集）：',
+  '- `/help` — 显示本帮助信息',
+  '- `/status` — 查看当前 Bot 状态、会话与卡片健康度',
+  '- `/new` — 干净地开启新会话（不携带旧会话交接摘要）',
+  '- `/stop` — 立即停止当前频道正在执行的任务',
+  '- `/compact` — 压缩当前会话上下文',
+  '- `/rules` — 查看当前频道生效的规则摘要',
+  '- `/tools` — 查看当前账号工具权限与能力范围',
+  '- `/model [provider/model|reset]` — 查看或切换当前频道模型覆盖',
+].join('\n')
+
+export class TurnRunner {
+  readonly accountId: string
+  readonly #getAccount: () => AccountRecord
+  readonly #getBotConfig: () => OctoBotConfig
+  readonly #getApiBase: () => string
+  readonly #getToken: () => string
+  readonly #store: RuntimeDb
+  readonly #api: OctoClient
+  readonly #channelApi: ChannelApi
+  readonly #dsh: DshHost
+  readonly #telemetry: AccountTelemetry
+  readonly #ownerUid: string | undefined
+  readonly #fetchImpl: typeof fetch | undefined
+  readonly #onCardOpened: ((messageId: string) => void) | undefined
+  readonly #onCardClosed: ((messageId: string) => void) | undefined
+  readonly #onMetricsChanged: (() => void) | undefined
+  readonly #onConversationChanged: TurnRunnerOptions['onConversationChanged']
+  readonly #onReviewChanged: ((reviewCount: number) => void) | undefined
+  readonly #now: () => number
+  readonly #log: (event: string) => void
+
+  readonly wafState = new WafFallbackState('compact')
+  readonly questions: QuestionBridge
+  readonly #questionBindings = new Map<string, QuestionCardBinding>()
+  readonly #activeControllers = new Map<string, Set<AbortController>>()
+
+  constructor(options: TurnRunnerOptions) {
+    this.accountId = options.accountId
+    this.#getAccount = options.getAccount
+    this.#getBotConfig = options.getBotConfig
+    this.#getApiBase = options.getApiBase
+    this.#getToken = options.getToken
+    this.#store = options.store
+    this.#api = options.api
+    this.#channelApi = options.channelApi
+    this.#dsh = options.dsh
+    this.#telemetry = options.telemetry
+    this.#ownerUid = options.ownerUid
+    this.#fetchImpl = options.fetchImpl
+    this.#onCardOpened = options.onCardOpened
+    this.#onCardClosed = options.onCardClosed
+    this.#onMetricsChanged = options.onMetricsChanged
+    this.#onConversationChanged = options.onConversationChanged
+    this.#onReviewChanged = options.onReviewChanged
+    this.#now = options.now ?? Date.now
+    this.#log = options.log ?? (() => {})
+
+    this.questions = new QuestionBridge({
+      api: {
+        send: (channelId, text, signal, channelType, replyToId) =>
+          this.#api.send(channelId, text, signal, channelType as ChannelType, replyToId),
+        editProgress: (route, messageId, frame, _key, final, signal) =>
+          this.#api.editProgress(
+            { channel_id: route.channel_id, channel_type: route.channel_type as ChannelType },
+            messageId,
+            frame,
+            1,
+            !final,
+            signal,
+          ),
+      },
+      store: {
+        bindCard: (binding) => {
+          this.#questionBindings.set(binding.messageId, binding)
+          this.#store.saveCardBinding(binding.messageId, JSON.stringify(binding), this.#now() + 30 * 60_000)
+          this.#onCardOpened?.(binding.messageId)
+        },
+        finishQuestionCard: (messageId) => {
+          this.#questionBindings.delete(messageId)
+          this.#onCardClosed?.(messageId)
+        },
+        questionFeedbackSent: (messageId) => {
+          this.#questionBindings.delete(messageId)
+          this.#onCardClosed?.(messageId)
+        },
+        unfinishedQuestionCards: () => [...this.#questionBindings.values()],
+      },
+      log: this.#log,
+    })
+  }
+
+  /**
+   * Real card & WAF health read by OpsService.doctor().
+   */
+  getCardHealth(): OctoCardHealth {
+    return this.wafState.getHealth()
+  }
+
+  /**
+   * Record a card/transport error against WafFallbackState and AccountTelemetry.
+   * Official JSON business 403s fail closed and never trigger fallback.
+   */
+  recordCardError(error: unknown): ReturnType<WafFallbackState['recordError']> {
+    const decision = this.wafState.recordError(toWafErrorLike(error), this.#now())
+    if (decision.reason === 'waf_blocked' || decision.reason === 'already_typing') {
+      this.#telemetry.recordWafBlock(this.#now())
+      this.#onMetricsChanged?.()
+    }
+    return decision
+  }
+
+  /**
+   * Bypass queue and immediately abort active turns + stop pending jobs on a route.
+   */
+  stopRoute(channelType: ChannelType, channelId: string): number {
+    const key = `${channelType}:${channelId}`
+    let stopped = 0
+    const controllers = this.#activeControllers.get(key)
+    if (controllers) {
+      for (const ctrl of controllers) {
+        ctrl.abort(new Error('octo_user_stop'))
+        stopped += 1
+      }
+    }
+    const rows = this.#store.stmts.allRows<{ seq: number }>(
+      `SELECT seq FROM jobs
+       WHERE channel_type = ? AND COALESCE(channel_id, sender) = ?
+         AND state IN ('queued', 'running', 'ready', 'sending')`,
+      channelType,
+      channelId,
+    )
+    for (const row of rows) {
+      if (this.#store.stopJob(row.seq)) stopped += 1
+    }
+    return stopped
+  }
+
+  abortAll(): void {
+    for (const controllers of this.#activeControllers.values()) {
+      for (const ctrl of controllers) {
+        ctrl.abort(new Error('account_stopping'))
+      }
+    }
+    this.#activeControllers.clear()
+  }
+
+  #registerController(key: string, ctrl: AbortController): () => void {
+    let set = this.#activeControllers.get(key)
+    if (!set) {
+      set = new Set()
+      this.#activeControllers.set(key, set)
+    }
+    set.add(ctrl)
+    return () => {
+      set?.delete(ctrl)
+      if (set && set.size === 0) this.#activeControllers.delete(key)
+    }
+  }
+
+  #resolveCommand(job: JobRow, meta: ParsedJobMetadata, account: AccountRecord): {
+    command?: SlashCommand
+    arg?: string
+  } {
+    if (meta.command) return { command: meta.command, arg: meta.commandArg }
+    const parsed = parseSafeCommand(
+      job.input,
+      {
+        sendMode: account.sendMode,
+        dmCommands: account.dmCommands,
+        groupCommands: account.groupCommands,
+        allowFiles: account.allowFiles,
+      },
+      {
+        routeAllowed: true,
+        actorApproved: true,
+        hasAttachments: Boolean(meta.attachments?.length),
+        channelType: job.channel_type,
+        isBotOwner: this.#ownerUid !== undefined ? job.sender === this.#ownerUid : true,
+        botUid: account.botUid,
+      },
+    )
+    if (parsed.kind === 'command') {
+      return { command: parsed.command, ...(parsed.arg !== undefined ? { arg: parsed.arg } : {}) }
+    }
+    return {}
+  }
+
+  async #deliverText(
+    route: { channel_id: string; channel_type: ChannelType },
+    text: string,
+    signal: AbortSignal,
+    mention?: unknown,
+  ): Promise<string> {
+    const bounded = boundedMarkdown(text)
+    const segments = textSegments(bounded)
+    const parts = segments.length > 0 ? segments : [bounded]
+    let lastId = ''
+    for (let i = 0; i < parts.length; i++) {
+      signal.throwIfAborted()
+      const part = parts[i]!
+      lastId = await this.#api.send(
+        route.channel_id,
+        part,
+        signal,
+        route.channel_type,
+        undefined,
+        i === 0 ? mention : undefined,
+      )
+    }
+    return lastId
+  }
+
+  async #runSlashCommand(
+    command: SlashCommand,
+    arg: string | undefined,
+    job: JobRow,
+    account: AccountRecord,
+    convKey: string,
+    channelId: string,
+    signal: AbortSignal,
+  ): Promise<string> {
+    const route = { channel_id: channelId, channel_type: job.channel_type }
+    const nowMs = this.#now()
+
+    switch (command) {
+      case 'help':
+        return await this.#deliverText(route, SAFE_COMMAND_HELP, signal)
+
+      case 'status': {
+        const current = this.#store.session(convKey, account.idleMinutes, nowMs, false)
+        const m = this.#telemetry.metrics(nowMs)
+        const health = this.getCardHealth()
+        const lines = [
+          `Bot：${account.label}（${account.botKind === 'app' ? 'App Bot' : 'User Bot'}）`,
+          `会话：\`${current.session_id}\``,
+          `模型：${account.provider && account.model ? `${account.provider}/${account.model}` : '宿主默认'}`,
+          `卡片：profile=${health.profile} · wafBlocks=${health.wafBlockedCount}`,
+          `24h 统计：total=${m.turnsTotal} · ok=${m.turnsSucceeded} · fail=${m.turnsFailed} · active=${m.activeTurns}`,
+        ]
+        return await this.#deliverText(route, lines.join('\n'), signal)
+      }
+
+      case 'new': {
+        // CLEAN new session with NO handoff summary!
+        const fresh = this.#store.session(convKey, 0, nowMs, true)
+        this.#onConversationChanged?.(fresh.session_id, {
+          channelType: job.channel_type,
+          channelId,
+          state: 'sent',
+        })
+        return await this.#deliverText(route, '已开启全新的干净会话。', signal)
+      }
+
+      case 'stop': {
+        const stopped = this.stopRoute(job.channel_type, channelId)
+        return await this.#deliverText(route, stopped > 0 ? `已停止 ${stopped} 个任务。` : '当前频道没有正在运行的任务。', signal)
+      }
+
+      case 'compact': {
+        const current = this.#store.session(convKey, account.idleMinutes, nowMs, false)
+        const override = this.#store.getChannelOverride(channelId)
+        const modelProfile = override?.provider && override?.model
+          ? { provider: override.provider, model: override.model, reasoningEffort: override.reasoningEffort }
+          : undefined
+        const result = await this.#dsh.compactSession(current.session_id, signal, modelProfile)
+        if (result.ok) {
+          this.#telemetry.recordCompaction(nowMs)
+          this.#onMetricsChanged?.()
+          return await this.#deliverText(route, '当前会话上下文已完成压缩。', signal)
+        }
+        return await this.#deliverText(route, `上下文压缩未执行：${result.reason ?? 'unavailable'}。`, signal)
+      }
+
+      case 'rules': {
+        if (job.channel_type === 1) {
+          return await this.#deliverText(route, '私聊会话不适用群规则文档。', signal)
+        }
+        const docs = await this.#api.rules(job.channel_type, channelId, account.threadRuleMode, signal)
+        const summary = docs.map((d) =>
+          `- [${d.kind}] v${d.version}：${d.status === 'present' ? `${d.markdown.length} 字符` : '空'}`,
+        )
+        return await this.#deliverText(route, `当前频道规则：\n${summary.join('\n')}`, signal)
+      }
+
+      case 'tools': {
+        const ops = this.#channelApi.operations()
+        const lines = [
+          `权限级别：${account.permission}`,
+          `工具范围：${account.toolScope}`,
+          `允许文件：${account.allowFiles ? '是' : '否'}`,
+          `自动语音转写：${account.autoTranscribeVoice ? '是' : '否'}`,
+          `频道可用操作数：${ops.length}`,
+        ]
+        return await this.#deliverText(route, lines.join('\n'), signal)
+      }
+
+      case 'model': {
+        const existing = this.#store.getChannelOverride(channelId) ?? {}
+        if (!arg) {
+          const eff = resolveChannelConfig(account, channelId, { [channelId]: existing })
+          const label = eff.provider && eff.model ? `${eff.provider}/${eff.model}` : '宿主默认模型'
+          return await this.#deliverText(route, `当前频道模型：${label}`, signal)
+        }
+        if (arg === 'reset' || arg === 'default') {
+          const { provider: _p, model: _m, reasoningEffort: _r, ...rest } = existing
+          this.#store.saveChannelOverride(channelId, Object.keys(rest).length > 0 ? rest : null, nowMs)
+          return await this.#deliverText(route, '已恢复使用账号默认模型。', signal)
+        }
+        const slash = arg.indexOf('/')
+        if (slash <= 0 || slash === arg.length - 1) {
+          return await this.#deliverText(route, '用法：`/model provider/model` 或 `/model reset`。', signal)
+        }
+        const provider = arg.slice(0, slash)
+        const model = arg.slice(slash + 1)
+        const nextOverride = validateChannelOverride({
+          ...existing,
+          provider,
+          model,
+        })
+        this.#store.saveChannelOverride(channelId, nextOverride, nowMs)
+        return await this.#deliverText(route, `已切换当前频道模型为 \`${provider}/${model}\`。`, signal)
+      }
+    }
+  }
+
+  async #openProgressCard(
+    route: { channel_id: string; channel_type: ChannelType },
+    reasoningId: string,
+    account: AccountRecord,
+    signal: AbortSignal,
+  ): Promise<{ messageId?: string; seq: number; deduper: ProgressFrameDeduper }> {
+    const deduper = new ProgressFrameDeduper()
+    if (account.progress === 'off') return { seq: 0, deduper }
+
+    if (account.progress === 'typing' || !this.wafState.canSendCard()) {
+      await this.#api.typing(route, signal).catch(() => {})
+      return { seq: 0, deduper }
+    }
+
+    const mode = this.wafState.profile === 'compact' ? 'compact' : 'display'
+    const frame = renderProgressFrame({
+      mode,
+      reasoningId,
+      phase: 'running',
+      seconds: 0,
+      expansion: account.progressExpansion,
+    })
+    deduper.evaluate(frame)
+    try {
+      const messageId = await this.#api.progressCard(route, frame as unknown as Record<string, unknown>, signal)
+      this.#onCardOpened?.(messageId)
+      return { messageId, seq: 1, deduper }
+    } catch (error) {
+      const decision = this.recordCardError(error)
+      if (decision.reason === 'official_business_403') {
+        this.#log('progress_card_official_403_fail_closed')
+      }
+      await this.#api.typing(route, signal).catch(() => {})
+      return { seq: 0, deduper }
+    }
+  }
+
+  async #updateProgressCard(
+    route: { channel_id: string; channel_type: ChannelType },
+    progress: { messageId?: string; seq: number; deduper: ProgressFrameDeduper },
+    reasoningId: string,
+    account: AccountRecord,
+    phase: 'running' | 'responding' | 'delivering' | 'completed' | 'stopped' | 'error',
+    startMs: number,
+    extras: {
+      readonly activeTools?: number
+      readonly activeToolLabel?: string
+      readonly calls?: number
+      readonly files?: number
+      readonly waiting?: boolean
+      readonly approval?: boolean
+      readonly detail?: string
+    },
+    signal: AbortSignal,
+  ): Promise<void> {
+    if (!progress.messageId) {
+      if (account.progress !== 'off' && phase !== 'completed' && phase !== 'stopped' && phase !== 'error') {
+        await this.#api.typing(route, signal).catch(() => {})
+      }
+      return
+    }
+    if (!this.wafState.canSendCard()) return
+
+    const mode = this.wafState.profile === 'compact' ? 'compact' : 'display'
+    const frame = renderProgressFrame({
+      mode,
+      reasoningId,
+      phase,
+      seconds: Math.max(0, Math.floor((this.#now() - startMs) / 1000)),
+      expansion: account.progressExpansion,
+      ...extras,
+    })
+    const evalResult = progress.deduper.evaluate(frame)
+    if (!evalResult.changed) return
+
+    progress.seq += 1
+    try {
+      await this.#api.editProgress(
+        route,
+        progress.messageId,
+        frame as unknown as Record<string, unknown>,
+        progress.seq,
+        phase !== 'completed' && phase !== 'stopped' && phase !== 'error',
+        signal,
+      )
+    } catch (error) {
+      this.recordCardError(error)
+    }
+    if (phase === 'completed' || phase === 'stopped' || phase === 'error') {
+      this.#onCardClosed?.(progress.messageId)
+    }
+  }
+
+  async execute(job: JobRow, externalSignal: AbortSignal): Promise<void> {
+    const startMs = this.#now()
+    const account = this.#getAccount()
+    const botConfig = this.#getBotConfig()
+    const channelId = job.channel_id ?? job.sender
+    const route = { channel_id: channelId, channel_type: job.channel_type }
+    const routeId = `${job.channel_type}:${channelId}`
+    const convKey = conversationKey(job.channel_type, channelId)
+    const meta = parseJobMetadata(job.metadata)
+
+    const turnFsm = new DshTurnFSM('acquiring')
+    const controller = new AbortController()
+    const combinedSignal = AbortSignal.any([externalSignal, controller.signal])
+    const unregister = this.#registerController(routeId, controller)
+    const turnHandle = this.#telemetry.beginTurn(startMs)
+    const reasoningId = randomUUID()
+    let progress: { messageId?: string; seq: number; deduper: ProgressFrameDeduper } = {
+      seq: 0,
+      deduper: new ProgressFrameDeduper(),
+    }
+
+    const markReview = (issue: string): void => {
+      this.#store.reviewJob(job.seq, issue)
+      const count = this.#store.listReviewJobs({ limit: 200 }).length
+      this.#telemetry.setReviewCount(count, this.#now())
+      this.#onReviewChanged?.(count)
+    }
+
+    try {
+      // 1. Live admission check (uncached authoritative check).
+      const allowed = await this.#api.allowsMessage(
+        botConfig,
+        {
+          sender: job.sender,
+          channel_type: job.channel_type,
+          channel_id: channelId,
+          ambient: job.ambient === 1,
+          message_id: job.message_id,
+          ...(meta.directoryRecovery !== undefined ? { directoryRecovery: meta.directoryRecovery } : {}),
+          ...(job.metadata ? { metadata: job.metadata } : {}),
+        },
+        combinedSignal,
+      )
+      if (!allowed) {
+        this.#store.ignoreJob(job.seq, 'admission_denied')
+        turnHandle.finish('stopped', this.#now())
+        this.#onMetricsChanged?.()
+        return
+      }
+
+      // 2. Check safe slash commands (including queue-bypassing /stop, clean /new, /compact).
+      const cmd = this.#resolveCommand(job, meta, account)
+      if (cmd.command) {
+        this.#store.markJobRunning(job.seq, job.session_id)
+        const resultId = await this.#runSlashCommand(cmd.command, cmd.arg, job, account, convKey, channelId, combinedSignal)
+        this.#store.markJobSent(job.seq, resultId)
+        turnHandle.markTtft(this.#now())
+        turnHandle.finish('succeeded', this.#now())
+        this.#onMetricsChanged?.()
+        return
+      }
+
+      // 3. Resolve permission-clamped channel override.
+      const storedOverride = this.#store.getChannelOverride(channelId)
+      const effectiveConfig = resolveChannelConfig(
+        account,
+        channelId,
+        storedOverride ? { [channelId]: storedOverride } : undefined,
+      )
+
+      // 4. Parallel Promise.all fetch of rules + channelContext + attachments + readReceipt.
+      const mediaCfg = {
+        apiBase: this.#getApiBase(),
+        token: this.#getToken(),
+        ...(this.#fetchImpl ? { fetchImpl: this.#fetchImpl } : {}),
+      }
+      const rawAttachments = account.allowFiles && Array.isArray(meta.attachments) ? meta.attachments : []
+
+      const [rulesDocs, recentResult, downloadedAttachments] = await Promise.all([
+        job.channel_type === 1
+          ? Promise.resolve<RuleDocument[]>([])
+          : this.#api.rules(job.channel_type, channelId, effectiveConfig.threadRuleMode, combinedSignal).catch(() => []),
+        this.#api.recentMessages(botConfig, route, job.message_seq ?? undefined, combinedSignal, meta.quoteId).catch(() => ({
+          rows: [],
+          more: false,
+        })),
+        rawAttachments.length > 0
+          ? Promise.all(
+              rawAttachments.map((att) =>
+                downloadAttachment(mediaCfg, att, combinedSignal)
+                  .then((dl) => ({ ...dl, kind: att.kind }))
+                  .catch(() => null),
+              ),
+            ).then((items) => items.filter((x): x is NonNullable<typeof x> => x !== null))
+          : Promise.resolve([]),
+        this.#api.readReceipt(route, job.message_id, combinedSignal).catch(() => undefined),
+      ])
+
+      // 5. Opt-in autoTranscribeVoice (User Bot + allowFiles, fallback to DshHost.transcribeAudio).
+      let promptText = job.input
+      if (
+        effectiveConfig.autoTranscribeVoice
+        && account.botKind === 'user'
+        && account.allowFiles
+        && downloadedAttachments.length > 0
+      ) {
+        const audioItems = downloadedAttachments.filter((item) => item.kind === 'audio' || item.mime.startsWith('audio/'))
+        const transcripts: string[] = []
+        for (const audio of audioItems) {
+          let text = ''
+          try {
+            const res = await this.#api.transcribe(
+              { bytes: audio.bytes, mime: audio.mime, name: audio.name },
+              'append',
+              combinedSignal,
+            )
+            text = res.text.trim()
+          } catch {
+            // Fallback to DshHost STT service when Octo transcribe is unavailable.
+            text = (await this.#dsh.transcribeAudio(
+              { bytes: audio.bytes, mime: audio.mime, name: audio.name },
+              combinedSignal,
+            )).trim()
+          }
+          if (text) transcripts.push(text)
+        }
+        if (transcripts.length > 0) {
+          promptText = `${promptText ? `${promptText}\n\n` : ''}[语音转写]\n${transcripts.join('\n')}`
+        }
+      }
+
+      // 6. Acquire session & mark job running.
+      const sessionRef = this.#store.session(convKey, account.idleMinutes, startMs, false)
+      this.#store.markJobRunning(job.seq, sessionRef.session_id)
+      this.#onConversationChanged?.(sessionRef.session_id, {
+        channelType: job.channel_type,
+        channelId,
+        state: 'running',
+      })
+      turnFsm.send('claim')
+
+      // 7. Open progress card (label: '正在处理').
+      progress = await this.#openProgressCard(route, reasoningId, account, combinedSignal)
+
+      // 8. Run DSH turn with streaming stage updates.
+      const deliverables: string[] = []
+      let toolCalls = 0
+      let activeTools = 0
+      let activeToolLabel = ''
+      let markedTtft = false
+
+      const replyText = await this.#dsh.run(
+        { session_id: sessionRef.session_id, created: sessionRef.created === 1 },
+        promptText,
+        async () => {
+          this.#store.sessionCreated(convKey, sessionRef.session_id)
+        },
+        combinedSignal,
+        rulesDocs.length > 0 ? rulesDocs : undefined,
+        (stage) => {
+          if (!markedTtft && (stage === 'running' || stage === 'responding')) {
+            markedTtft = true
+            turnHandle.markTtft(this.#now())
+          }
+          if (stage === 'question') {
+            this.#telemetry.recordQuestionWait(this.#now())
+            void this.#updateProgressCard(route, progress, reasoningId, account, 'running', startMs, {
+              waiting: true,
+              calls: toolCalls,
+            }, combinedSignal)
+          } else if (stage === 'approval') {
+            this.#telemetry.recordApprovalWait(this.#now())
+            void this.#updateProgressCard(route, progress, reasoningId, account, 'running', startMs, {
+              approval: true,
+              calls: toolCalls,
+            }, combinedSignal)
+          }
+        },
+        effectiveConfig.timeoutMs ?? account.timeoutMs,
+        account.permission !== 'text-only',
+        {
+          channelId,
+          channelType: job.channel_type,
+          senderId: job.sender,
+          channelConfig: {
+            ...(effectiveConfig.provider && effectiveConfig.model
+              ? { provider: effectiveConfig.provider, model: effectiveConfig.model, reasoningEffort: effectiveConfig.reasoningEffort }
+              : {}),
+            ...(effectiveConfig.agentPreset ? { agentPreset: effectiveConfig.agentPreset } : {}),
+            ...(effectiveConfig.soul ? { soul: effectiveConfig.soul } : {}),
+          },
+          channelContext: recentResult.rows.length > 0 ? { messages: recentResult.rows } : undefined,
+          attachments: downloadedAttachments.map((item) => ({ bytes: item.bytes, name: item.name, mime: item.mime })),
+          onTurnSnapshot: (snapshot) => {
+            if (snapshot.budget.truncated.length > 0 || snapshot.budget.dropped.length > 0) {
+              this.#telemetry.recordContextTruncation(
+                snapshot.budget.truncated.length + snapshot.budget.dropped.length,
+                this.#now(),
+              )
+            }
+          },
+          onDeliverables: (paths) => {
+            deliverables.push(...paths)
+          },
+          onTrace: (item) => {
+            if (item.kind === 'tool_start') {
+              toolCalls += 1
+              activeTools += 1
+              activeToolLabel = progressToolLabel(item.toolName)
+            } else {
+              activeTools = Math.max(0, activeTools - 1)
+            }
+            void this.#updateProgressCard(route, progress, reasoningId, account, 'running', startMs, {
+              activeTools,
+              activeToolLabel: activeTools > 0 ? activeToolLabel : undefined,
+              calls: toolCalls,
+            }, combinedSignal)
+          },
+          onQuestion: async (questions, qSignal) => {
+            const answer = await this.questions.ask(
+              questions.map((q) => ({
+                id: q.id,
+                question: q.question,
+                ...(q.header ? { header: q.header } : {}),
+                ...(q.detail ? { detail: q.detail } : {}),
+                ...(q.multiSelect !== undefined ? { multiSelect: q.multiSelect } : {}),
+                ...(q.options ? { options: q.options } : {}),
+              })),
+              {
+                sender: job.sender,
+                session_id: sessionRef.session_id,
+                channel_id: channelId,
+                channel_type: job.channel_type,
+              },
+              qSignal,
+            )
+            return {
+              answers: answer.answers.map((a) => ({
+                id: a.id,
+                selected: a.selected,
+                ...(a.custom !== undefined ? { custom: a.custom } : {}),
+              })),
+            }
+          },
+        },
+      )
+
+      turnHandle.markTtft(this.#now())
+      turnFsm.send('commit')
+      this.#store.markJobReady(job.seq, replyText)
+
+      // 9. Live delivery re-authorization before sending outbound reply.
+      const stillAllowed = await this.#api.verifyLiveAccess(
+        botConfig,
+        {
+          sender: job.sender,
+          channel_type: job.channel_type,
+          channel_id: channelId,
+          ambient: job.ambient === 1,
+          message_id: job.message_id,
+        },
+        combinedSignal,
+      )
+      if (!stillAllowed) {
+        this.#store.ignoreJob(job.seq, 'delivery_access_revoked')
+        await this.#updateProgressCard(route, progress, reasoningId, account, 'stopped', startMs, {
+          calls: toolCalls,
+          detail: '发送前权限校验未通过',
+        }, combinedSignal)
+        turnHandle.finish('stopped', this.#now())
+        this.#onMetricsChanged?.()
+        return
+      }
+
+      // 10. Prepare deliverables & compose rich media plan (type 14 multi-image + text).
+      await this.#updateProgressCard(route, progress, reasoningId, account, 'delivering', startMs, {
+        calls: toolCalls,
+      }, combinedSignal)
+
+      const preparedFiles = account.allowFiles && deliverables.length > 0
+        ? (await Promise.all(
+            deliverables.map(async (relPath) => {
+              try {
+                const file = await readDeliverable(account.cwd, relPath, combinedSignal)
+                const uploaded = await prepareAttachment(mediaCfg, file, combinedSignal)
+                return {
+                  name: file.name,
+                  mime: file.mime,
+                  url: uploaded.url,
+                  size: uploaded.size,
+                  ...(uploaded.width ? { width: uploaded.width } : {}),
+                  ...(uploaded.height ? { height: uploaded.height } : {}),
+                  type: uploaded.type,
+                }
+              } catch {
+                return null
+              }
+            }),
+          )).filter((f): f is NonNullable<typeof f> => f !== null)
+        : []
+
+      const members = job.channel_type === 1
+        ? []
+        : await this.#api.getGroupMembers(channelId.split('____')[0]!, combinedSignal).catch(() => [])
+      const mentioned = finalMentions(replyText, members)
+      const plan = composeRichMediaPlan(mentioned.text, preparedFiles)
+
+      this.#store.markJobSending(job.seq)
+      let sentId = ''
+      try {
+        if (plan.mode === 'richtext' && plan.images.length > 0) {
+          const richPayload = buildRichTextPayload(
+            plan.text,
+            plan.images.map((img) => ({
+              url: String(img.url ?? ''),
+              width: Number(img.width ?? 1),
+              height: Number(img.height ?? 1),
+              ...(img.name ? { name: String(img.name) } : {}),
+              ...(typeof img.size === 'number' ? { size: img.size } : {}),
+            })),
+          )
+          sentId = await this.#api.sendPayload(route, richPayload as unknown as Record<string, unknown>, combinedSignal)
+          for (const file of plan.files) {
+            await this.#api.sendPayload(route, {
+              type: 8,
+              url: file.url,
+              name: file.name,
+              size: file.size,
+            }, combinedSignal)
+          }
+        } else {
+          sentId = await this.#deliverText(route, plan.text || replyText, combinedSignal, mentioned.mention)
+          for (const item of [...plan.images, ...plan.files]) {
+            await this.#api.sendPayload(route, {
+              type: item['type'] === 2 ? 2 : 8,
+              url: item.url,
+              name: item.name,
+              size: item.size,
+            }, combinedSignal)
+          }
+        }
+      } catch (sendError) {
+        if (sendError instanceof OctoError && sendError.status === 429) {
+          this.#telemetry.recordRateLimited429(this.#now())
+        }
+        markReview('send_unconfirmed')
+        await this.#updateProgressCard(route, progress, reasoningId, account, 'error', startMs, {
+          calls: toolCalls,
+          detail: '回复发送未确认，已进入复核队列',
+        }, combinedSignal)
+        turnHandle.finish('failed', this.#now())
+        this.#onMetricsChanged?.()
+        return
+      }
+
+      this.#store.markJobSent(job.seq, sentId)
+      await this.#updateProgressCard(route, progress, reasoningId, account, 'completed', startMs, {
+        calls: toolCalls,
+        files: preparedFiles.length,
+      }, combinedSignal)
+      turnHandle.finish('succeeded', this.#now())
+      this.#onConversationChanged?.(sessionRef.session_id, {
+        channelType: job.channel_type,
+        channelId,
+        state: 'sent',
+      })
+      this.#onMetricsChanged?.()
+    } catch (error) {
+      if (error instanceof OctoError && error.status === 429) {
+        this.#telemetry.recordRateLimited429(this.#now())
+      }
+      if (controller.signal.aborted || externalSignal.aborted) {
+        this.#store.stopJob(job.seq)
+        await this.#updateProgressCard(route, progress, reasoningId, account, 'stopped', startMs, {
+          detail: '任务已停止',
+        }, new AbortController().signal).catch(() => {})
+        turnHandle.finish('stopped', this.#now())
+      } else {
+        const issue = error instanceof Error ? error.message.slice(0, 64) : 'turn_failed'
+        markReview(issue)
+        await this.#updateProgressCard(route, progress, reasoningId, account, 'error', startMs, {
+          detail: PROGRESS_LABELS.error,
+        }, new AbortController().signal).catch(() => {})
+        turnHandle.finish('failed', this.#now())
+      }
+      this.#onMetricsChanged?.()
+    } finally {
+      unregister()
+    }
+  }
+}

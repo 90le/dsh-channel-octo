@@ -1,0 +1,791 @@
+import assert from 'node:assert/strict'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, it } from 'node:test'
+
+import {
+  AccountRegistryService,
+  AccountTelemetry,
+  BotSupervisor,
+  EcoService,
+  OpsService,
+  ProactiveService,
+  RecoveryService,
+  TurnRunner,
+} from '../src/app/index.ts'
+import { ChannelApi } from '../src/infra/channel-api/index.ts'
+import { OctoClient, OctoError, brandOctoError } from '../src/infra/octo/index.ts'
+import { RegistryDb, RuntimeDb } from '../src/infra/sqlite/index.ts'
+
+const tempDirs = []
+function makeTempDir() {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-octo-app-'))
+  tempDirs.push(dir)
+  return dir
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()
+    try {
+      rmSync(dir, { recursive: true, force: true })
+    } catch {
+      // Ignore cleanup races on Windows.
+    }
+  }
+})
+
+function makeMemoryVault() {
+  const map = new Map()
+  return {
+    map,
+    set: async (k, v) => { map.set(k, v) },
+    resolve: async (k) => map.get(k),
+    unset: async (k) => { map.delete(k) },
+  }
+}
+
+function makeMockCtx(cwd, options = {}) {
+  const services = new Map(Object.entries(options.services ?? {}))
+  return {
+    get: (name) => services.get(name),
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+    on: () => () => {},
+    agentDefaultModel: {
+      currentSelection: () => ({ provider: 'deepseek', model: 'deepseek-chat' }),
+    },
+    agentPresets: {
+      defaultId: 'standard',
+      mount: async () => {},
+      compositionInventory: async () => [{ id: 'standard', label: 'Standard', isDefault: true }],
+    },
+    sessions: { flush: async () => {} },
+    tools: {},
+    systemPrompt: {},
+    ...(options.extra ?? {}),
+  }
+}
+
+function makeFakeFetch({ botUid = 'bot_user_1', spaceId = 'space_1' } = {}) {
+  const calls = []
+  const fetchImpl = async (url, init = {}) => {
+    const u = String(url)
+    calls.push({ url: u, method: init.method ?? 'GET', body: init.body })
+
+    if (u.endsWith('/v1/auth/verify-bot')) {
+      return new Response(JSON.stringify({ bot_uid: botUid, space_id: spaceId, owner_uid: 'owner_1' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    }
+    if (u.includes('/v1/bot/messages/sync')) {
+      return new Response(JSON.stringify({ messages: [], more: false }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    }
+    if (u.includes('/v1/bot/groups?')) {
+      return new Response(JSON.stringify({
+        groups: [{ group_no: 'a'.repeat(32), space_id: spaceId, name: 'Test Group', status: 1 }],
+      }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    }
+    if (u.endsWith(`/v1/bot/groups/${'a'.repeat(32)}/members`)) {
+      return new Response(JSON.stringify({
+        members: [
+          { uid: botUid, name: 'Bot', robot: 1, status: 1 },
+          { uid: 'user_1', name: 'Alice', robot: 0, status: 1 },
+        ],
+      }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    }
+    if (u.endsWith(`/v1/bot/groups/${'a'.repeat(32)}`)) {
+      return new Response(JSON.stringify({
+        group_no: 'a'.repeat(32),
+        name: 'Test Group',
+        status: 1,
+      }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    }
+    if (u.includes('/threads?')) {
+      return new Response(JSON.stringify({ count: 0, list: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    }
+    if (u.endsWith('/v1/bot/sendMessage')) {
+      return new Response(JSON.stringify({ message_id: String(100000000000000 + calls.length) }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    }
+    if (u.endsWith('/v1/bot/readReceipt') || u.endsWith('/v1/bot/typing') || u.endsWith('/v1/bot/message/edit')) {
+      return new Response(JSON.stringify({ status: 200 }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    }
+    if (u.endsWith('/v1/bot/events')) {
+      return new Response(JSON.stringify({ status: 1, results: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    }
+    return new Response(JSON.stringify({ status: 200 }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    })
+  }
+  return { fetchImpl, calls }
+}
+
+function makeFakeDsh(overrides = {}) {
+  const calls = { run: [], compact: [] }
+  return {
+    calls,
+    capabilities: () => ({}),
+    exists: async () => true,
+    transcribeAudio: async () => 'fallback voice text',
+    compactSession: async (sessionId, _signal, profile) => {
+      calls.compact.push({ sessionId, profile })
+      return { ok: true, compacted: true }
+    },
+    run: async (session, text, onCreated, _signal, _rules, onStage) => {
+      calls.run.push({ session, text })
+      if (!session.created) await onCreated()
+      onStage?.('running')
+      onStage?.('responding')
+      return `echo:${text}`
+    },
+    ...overrides,
+  }
+}
+
+describe('v3 app services integration', () => {
+  it('AccountTelemetry emits full AccountMetrics including turnsTotal and prunes >24h', () => {
+    let now = 1_700_000_000_000
+    const telemetry = new AccountTelemetry('11111111-1111-4111-8111-111111111111', { now: () => now })
+
+    const t1 = telemetry.beginTurn(now)
+    now += 120
+    t1.markTtft(now)
+    now += 380
+    t1.finish('succeeded', now)
+
+    const t2 = telemetry.beginTurn(now)
+    now += 50
+    t2.finish('failed', now)
+
+    telemetry.recordWafBlock(now)
+    telemetry.recordCompaction(now)
+    telemetry.setReviewCount(2, now)
+
+    const m = telemetry.metrics(now)
+    assert.equal(m.turnsTotal, 2)
+    assert.equal(m.turnsSucceeded, 1)
+    assert.equal(m.turnsFailed, 1)
+    assert.equal(m.turnsStopped, 0)
+    assert.equal(m.activeTurns, 0)
+    assert.equal(m.avgTtftMs, 120)
+    assert.equal(m.p95TtftMs, 120)
+    assert.equal(m.avgDurationMs, 275)
+    assert.equal(m.wafBlocks, 1)
+    assert.equal(m.compactions, 1)
+    assert.equal(m.reviewCount, 2)
+
+    // Advance past 24h window -> rolling metrics expire.
+    now += 24 * 60 * 60 * 1000 + 1
+    const after = telemetry.metrics(now)
+    assert.equal(after.turnsTotal, 0)
+    assert.equal(after.wafBlocks, 0)
+    assert.equal(after.compactions, 0)
+  })
+
+  it('listOverrides and listChannels work with real RuntimeDb (no Map.map() crash)', async () => {
+    const dataDir = makeTempDir()
+    const vault = makeMemoryVault()
+    const { fetchImpl } = makeFakeFetch()
+    const ctx = makeMockCtx(dataDir, { services: { credentials: vault } })
+
+    const supervisor = new BotSupervisor({
+      dataDir,
+      ctx,
+      credentials: vault,
+      fetchImpl,
+      disableRealtime: true,
+      createDshHost: () => makeFakeDsh(),
+    })
+
+    const serverRev = supervisor.registry.getServerConfig().revision
+    const { account } = await supervisor.createAccount({
+      revision: serverRev,
+      account: {
+        label: 'Test Bot',
+        token: 'bf_secret_token_never_stored_in_sqlite_1234',
+        cwd: dataDir,
+      },
+    })
+
+    await supervisor.start()
+
+    // Ensure raw token is NOT persisted in registry.sqlite!
+    const rawDbBytes = readFileSync(join(dataDir, 'registry.sqlite'), 'latin1')
+    assert.equal(rawDbBytes.includes('bf_secret_token_never_stored_in_sqlite_1234'), false)
+
+    const rt = supervisor.getRuntime(account.id)
+    assert.ok(rt)
+    const groupId = 'a'.repeat(32)
+    rt.store.rememberNavigationNames([[2, groupId, 'Engineering Group']])
+    rt.store.saveChannelOverride(groupId, { provider: 'deepseek', model: 'deepseek-reasoner' })
+
+    // Previously crashed in v2 because it called .map() on a Map!
+    const overridesRes = supervisor.listOverrides(account.id)
+    assert.equal(overridesRes.accountId, account.id)
+    assert.equal(overridesRes.overrides[groupId]?.model, 'deepseek-reasoner')
+    assert.ok(Array.isArray(overridesRes.channels))
+    assert.equal(overridesRes.channels.length, 1)
+    assert.equal(overridesRes.channels[0].channelId, groupId)
+    assert.equal(overridesRes.channels[0].source, 'local')
+
+    // Reject privilege escalation on override write.
+    assert.throws(
+      () => supervisor.saveOverride(account.id, groupId, { permission: 'full-access' }),
+      (err) => err.code === 'channel_override_privilege_escalation',
+    )
+
+    const channelsRes = await supervisor.listChannels(account.id, { refresh: true })
+    assert.equal(channelsRes.accountId, account.id)
+    assert.equal(channelsRes.liveFetched, true)
+    assert.ok(Array.isArray(channelsRes.channels))
+    assert.ok(channelsRes.channels.some((c) => c.channelId === groupId))
+
+    await supervisor.stop()
+  })
+
+  it('ProactiveService enforces rate limits and idempotency across a simulated restart', async () => {
+    const dataDir = makeTempDir()
+    const dbPath = join(dataDir, 'registry.sqlite')
+    const vault = makeMemoryVault()
+    const { fetchImpl } = makeFakeFetch()
+
+    const reg1 = new RegistryDb(dbPath)
+    const regService = new AccountRegistryService({ registry: reg1, credentials: vault, fetchImpl })
+    const entry = await regService.createAccount({
+      revision: reg1.getServerConfig().revision,
+      account: {
+        label: 'Proactive Bot',
+        token: 'bf_proactive_token_9876543210',
+        cwd: dataDir,
+      },
+    })
+
+    const sent = []
+    let now = 1_700_000_000_000
+    const makeSender = () => ({
+      verifyAccess: async () => true,
+      sendText: async (_id, _route, text) => {
+        sent.push(text)
+        return `msg_${sent.length}`
+      },
+      sendCard: async () => 'card_1',
+    })
+
+    const svc1 = new ProactiveService({
+      registry: reg1,
+      sender: makeSender(),
+      now: () => now,
+    })
+
+    const groupId = 'b'.repeat(32)
+    svc1.saveRoute(entry.account.id, {
+      channel_type: 2,
+      channel_id: groupId,
+      label: 'Alerts',
+      enabled: true,
+      rateLimit: { max: 2, windowMs: 60_000 },
+      quietHours: null,
+    })
+
+    const r1 = await svc1.push(entry.account.id, {
+      channel_type: 2,
+      channel_id: groupId,
+      idempotencyKey: 'idem-key-1',
+      text: 'alert 1',
+    })
+    assert.equal(r1.ok, true)
+    assert.equal(sent.length, 1)
+
+    // Close DB and re-open to simulate full process restart!
+    reg1.close()
+
+    const reg2 = new RegistryDb(dbPath)
+    const svc2 = new ProactiveService({
+      registry: reg2,
+      sender: makeSender(),
+      now: () => now,
+    })
+
+    // Duplicate idempotency key MUST still be blocked after restart!
+    const dup = await svc2.push(entry.account.id, {
+      channel_type: 2,
+      channel_id: groupId,
+      idempotencyKey: 'idem-key-1',
+      text: 'alert 1 duplicate',
+    })
+    assert.equal(dup.ok, false)
+    assert.equal(dup.blocked, true)
+    assert.equal(dup.reason, 'duplicate_idempotency_key')
+
+    // Second unique key passes (2 / 2 in window).
+    const r2 = await svc2.push(entry.account.id, {
+      channel_type: 2,
+      channel_id: groupId,
+      idempotencyKey: 'idem-key-2',
+      text: 'alert 2',
+    })
+    assert.equal(r2.ok, true)
+    assert.equal(sent.length, 2)
+
+    // Third key MUST be rate limited across restart!
+    const r3 = await svc2.push(entry.account.id, {
+      channel_type: 2,
+      channel_id: groupId,
+      idempotencyKey: 'idem-key-3',
+      text: 'alert 3',
+    })
+    assert.equal(r3.ok, false)
+    assert.equal(r3.blocked, true)
+    assert.equal(r3.reason, 'rate_limited')
+    assert.equal(sent.length, 2)
+
+    reg2.close()
+  })
+
+  it('overview() includes real non-zero metrics.turnsTotal and doctor() reports real WAF fallback state', async () => {
+    const dataDir = makeTempDir()
+    const vault = makeMemoryVault()
+    const { fetchImpl } = makeFakeFetch()
+    const ctx = makeMockCtx(dataDir, { services: { credentials: vault } })
+    const sseEvents = []
+
+    const supervisor = new BotSupervisor({
+      dataDir,
+      ctx,
+      credentials: vault,
+      fetchImpl,
+      disableRealtime: true,
+      createDshHost: () => makeFakeDsh(),
+    })
+    const unsubscribe = supervisor.subscribeEvents((ev) => sseEvents.push(ev))
+    assert.equal(sseEvents[0].type, 'ready')
+
+    const { account } = await supervisor.createAccount({
+      revision: supervisor.registry.getServerConfig().revision,
+      account: {
+        label: 'Metrics Bot',
+        token: 'bf_metrics_token_1234567890',
+        cwd: dataDir,
+      },
+    })
+    await supervisor.start()
+
+    const rt = supervisor.getRuntime(account.id)
+    assert.ok(rt)
+
+    // Execute a real turn through RuntimeDb + TurnRunner.
+    const added = rt.store.addJob('900000000000001', {
+      messageId: '900000000000001',
+      sender: 'user_1',
+      text: 'hello v3',
+      channelType: 1,
+      channelId: 'user_1',
+    })
+    assert.equal(added.inserted, true)
+    const job = rt.store.getJob(added.seq)
+    await rt.turnRunner.execute(job, new AbortController().signal)
+
+    const overview = supervisor.overview()
+    const summary = overview.accounts.find((a) => a.id === account.id)
+    assert.ok(summary)
+    assert.equal(summary.metrics.turnsTotal, 1)
+    assert.equal(summary.metrics.turnsSucceeded, 1)
+
+    // Official JSON business 403 must FAIL CLOSED (no WAF fallback, count stays 0).
+    const official403 = brandOctoError(new OctoError('http_403', 403), {
+      status: 403,
+      apiCode: 'api_permission_denied',
+      officialCode: 'err.server.bot_api.not_group_member',
+    })
+    const officialDecision = rt.turnRunner.recordCardError(official403)
+    assert.equal(officialDecision.fellBack, false)
+    assert.equal(officialDecision.reason, 'official_business_403')
+    assert.equal(supervisor.doctor(account.id).cards.profile, 'compact')
+    assert.equal(supervisor.doctor(account.id).cards.wafBlockedCount, 0)
+
+    // Real HTML/WAF 403 MUST trigger fallback compact -> display and surface in doctor()!
+    const waf403 = brandOctoError(new OctoError('http_403', 403), {
+      status: 403,
+      apiCode: 'api_permission_denied',
+    })
+    const wafDecision = rt.turnRunner.recordCardError(waf403)
+    assert.equal(wafDecision.fellBack, true)
+    assert.equal(wafDecision.profile, 'display')
+
+    const doctor = supervisor.doctor(account.id)
+    assert.equal(doctor.cards.profile, 'display')
+    assert.equal(doctor.cards.wafBlockedCount, 1)
+    const cardCheck = doctor.checks.find((c) => c.id === 'cards')
+    assert.equal(cardCheck.level, 'warn')
+    assert.match(cardCheck.detail, /wafBlockedCount=1/)
+
+    assert.ok(sseEvents.some((e) => e.type === 'metrics.updated'))
+    unsubscribe()
+    await supervisor.stop()
+  })
+
+  it('/new starts a clean session with NO handoff summary; /compact invokes DshHost.compactSession', async () => {
+    const dataDir = makeTempDir()
+    const { fetchImpl } = makeFakeFetch()
+    const fakeDsh = makeFakeDsh()
+    const store = new RuntimeDb(join(dataDir, 'runtime.sqlite'), 'bot_user_1')
+    const telemetry = new AccountTelemetry('22222222-2222-4222-8222-222222222222')
+    const api = new OctoClient({ apiBase: 'https://im.deepminer.com.cn/api', token: 'bf_cmd_test_123456', fetchImpl })
+    const account = {
+      id: '22222222-2222-4222-8222-222222222222',
+      label: 'Cmd Bot',
+      botUid: 'bot_user_1',
+      spaceId: 'space_1',
+      botKind: 'user',
+      cwd: dataDir,
+      transport: 'websocket',
+      enabled: true,
+      permission: 'default',
+      toolScope: 'private',
+      senderPolicy: 'octo',
+      allowedUids: ['user_1'],
+      channelPolicy: 'joined',
+      allowedGroupIds: [],
+      allowedThreadIds: [],
+      mentionPolicy: 'required',
+      threadRuleMode: 'thread-only',
+      progress: 'off',
+      progressExpansion: 'collapsed',
+      timeoutMs: 180_000,
+      maxConcurrentTurns: 4,
+      idleMinutes: 0,
+      sendMode: 'queue',
+      dmCommands: 'safe',
+      groupCommands: 'safe',
+      allowFiles: false,
+      autoTranscribeVoice: false,
+    }
+    const channelApi = new ChannelApi({
+      request: (p, b, s, o) => api.requestRaw(p, b, s, o),
+      config: { botUid: 'bot_user_1', spaceId: 'space_1', botKind: 'user', transport: 'websocket' },
+    })
+
+    const runner = new TurnRunner({
+      accountId: account.id,
+      getAccount: () => account,
+      getBotConfig: () => ({
+        botUid: account.botUid,
+        spaceId: account.spaceId,
+        botKind: account.botKind,
+        transport: account.transport,
+        senderPolicy: 'octo',
+        channelPolicy: 'joined',
+        mentionPolicy: 'required',
+        allowed: new Set(['user_1']),
+      }),
+      getApiBase: () => 'https://im.deepminer.com.cn/api',
+      getToken: () => 'bf_cmd_test_123456',
+      store,
+      api,
+      channelApi,
+      dsh: fakeDsh,
+      telemetry,
+      ownerUid: 'user_1',
+      fetchImpl,
+    })
+
+    // Seed an existing conversation session.
+    const initial = store.session('user_1', 0, Date.now(), false)
+    store.sessionCreated('user_1', initial.session_id)
+
+    // /new rotates to a fresh session WITHOUT invoking DshHost.run() (zero handoff summary!).
+    const newJobAdd = store.addJob('900000000000101', {
+      messageId: '900000000000101',
+      sender: 'user_1',
+      text: '/new',
+      channelType: 1,
+      channelId: 'user_1',
+    })
+    await runner.execute(store.getJob(newJobAdd.seq), new AbortController().signal)
+
+    const rotated = store.session('user_1', 0, Date.now(), false)
+    assert.notEqual(rotated.session_id, initial.session_id)
+    assert.equal(rotated.created, 0)
+    assert.equal(fakeDsh.calls.run.length, 0)
+
+    // /compact calls DshHost.compactSession on the active session and increments compactions.
+    const compactJobAdd = store.addJob('900000000000102', {
+      messageId: '900000000000102',
+      sender: 'user_1',
+      text: '/compact',
+      channelType: 1,
+      channelId: 'user_1',
+    })
+    await runner.execute(store.getJob(compactJobAdd.seq), new AbortController().signal)
+
+    assert.equal(fakeDsh.calls.compact.length, 1)
+    assert.equal(fakeDsh.calls.compact[0].sessionId, rotated.session_id)
+    assert.equal(telemetry.metrics().compactions, 1)
+
+    store.close()
+  })
+
+  it('RecoveryService has ZERO idle timer when no open cards and recovery is idle', () => {
+    const dataDir = makeTempDir()
+    const { fetchImpl } = makeFakeFetch()
+    const store = new RuntimeDb(join(dataDir, 'runtime.sqlite'), 'bot_user_1')
+    const api = new OctoClient({ apiBase: 'https://im.deepminer.com.cn/api', token: 'bf_rec_123456', fetchImpl })
+
+    const recovery = new RecoveryService({
+      store,
+      api,
+      getBotConfig: () => ({
+        botUid: 'bot_user_1',
+        spaceId: 'space_1',
+        botKind: 'user',
+        transport: 'websocket',
+        senderPolicy: 'octo',
+        channelPolicy: 'joined',
+        mentionPolicy: 'required',
+        allowed: new Set(),
+      }),
+      transport: () => 'websocket',
+      pollIntervalMs: 500,
+    })
+
+    recovery.start()
+    assert.equal(recovery.isIdle, true)
+    assert.equal(recovery.hasActiveTimer, false)
+
+    // Opening a card arms the timer; closing it disarms immediately.
+    recovery.notifyCardOpened('card_1')
+    assert.equal(recovery.isIdle, false)
+    assert.equal(recovery.hasActiveTimer, true)
+
+    recovery.notifyCardClosed('card_1')
+    assert.equal(recovery.isIdle, true)
+    assert.equal(recovery.hasActiveTimer, false)
+
+    recovery.stop()
+    store.close()
+  })
+
+  it('OpsService enforces review requeue safety, redacts exports, and creates atomic backups', async () => {
+    const dataDir = makeTempDir()
+    const backupDir = join(dataDir, 'backups')
+    const vault = makeMemoryVault()
+    const { fetchImpl } = makeFakeFetch()
+    const reg = new RegistryDb(join(dataDir, 'registry.sqlite'))
+    const regService = new AccountRegistryService({ registry: reg, credentials: vault, fetchImpl })
+    const entry = await regService.createAccount({
+      revision: reg.getServerConfig().revision,
+      account: {
+        label: 'Ops Bot',
+        token: 'bf_ops_secret_token_should_never_export',
+        cwd: dataDir,
+      },
+    })
+    const store = new RuntimeDb(join(dataDir, 'runtime.sqlite'), entry.account.botUid)
+
+    const ops = new OpsService({
+      registry: reg,
+      getRuntimeStore: (id) => (id === entry.account.id ? store : null),
+      getAccountStatus: () => 'online',
+      getTelemetry: () => null,
+      getCardHealth: () => ({ profile: 'compact', wafBlockedCount: 0, lastWafAt: null }),
+      backupDir,
+    })
+
+    // Job 1: attempted send -> requeue MUST be refused!
+    const j1 = store.addJob('900000000000201', { messageId: '900000000000201', sender: 'user_1', text: 'hi' })
+    store.markJobSending(j1.seq)
+    store.reviewJob(j1.seq, 'send_unconfirmed')
+    assert.throws(
+      () => ops.disposeReview(entry.account.id, j1.seq, 'requeue'),
+      (err) => err.code === 'requeue_refused',
+    )
+
+    // Job 2: explicitly unexecuted (attempts === 0 && !result_id) -> requeue allowed!
+    const j2 = store.addJob('900000000000202', { messageId: '900000000000202', sender: 'user_1', text: 'hello' })
+    store.reviewJob(j2.seq, 'never_started')
+    const requeued = ops.disposeReview(entry.account.id, j2.seq, 'requeue')
+    assert.equal(requeued.ok, true)
+    assert.equal(store.getJob(j2.seq).state, 'queued')
+
+    // Export config MUST never include raw token or secretRef.
+    const exported = JSON.stringify(ops.exportConfig())
+    assert.equal(exported.includes('bf_ops_secret_token_should_never_export'), false)
+    assert.equal(exported.includes('secretRef'), false)
+
+    // Import strips injected secret keys cleanly.
+    const imp = ops.importConfig({
+      accounts: [{ id: entry.account.id, label: 'Ops Bot Renamed', token: 'bf_evil_token' }],
+    })
+    assert.equal(imp.ok, true)
+    assert.equal(imp.importedAccounts, 1)
+    assert.ok(imp.strippedKeys.some((k) => k.endsWith('.token')))
+
+    // Upgrade check reports non-idle because j1 is in review (actually review isn't active), j2 IS queued!
+    const check = ops.upgradeCheck({ accountId: entry.account.id, backup: true })
+    assert.equal(check.idle, false)
+    assert.equal(check.backups.length, 1)
+    assert.equal(check.backups[0].ok, true)
+
+    store.close()
+    reg.close()
+  })
+
+  it('EcoService supports batch applyEcoToWorkspaces', () => {
+    const ws1 = makeTempDir()
+    const ws2 = makeTempDir()
+    writeFileSync(join(ws1, 'AGENTS.md'), '# Existing Agents\n', 'utf8')
+
+    const eco = new EcoService({
+      resolveCwd: (id) => (id === 'acc-1' ? ws1 : id === 'acc-2' ? ws2 : null),
+      exec: () => 'octo-cli 1.2.3',
+    })
+
+    const res = eco.applyEcoToWorkspaces(['acc-1', 'acc-2', 'missing'])
+    assert.deepEqual(
+      res.results.map((r) => [r.accountId, r.ok]),
+      [['acc-1', true], ['acc-2', true], ['missing', false]],
+    )
+    assert.match(readFileSync(join(ws1, 'AGENTS.md'), 'utf8'), /dsh-octo-cli:start/)
+    assert.match(readFileSync(join(ws2, 'AGENTS.md'), 'utf8'), /dsh-octo-cli:start/)
+  })
+
+  it('accepts both aggregate accountRevision and per-entity revision while rejecting stale revisions', async () => {
+    const dataDir = makeTempDir()
+    const vault = makeMemoryVault()
+    const { fetchImpl } = makeFakeFetch()
+    const ctx = makeMockCtx(dataDir, { services: { credentials: vault } })
+
+    const supervisor = new BotSupervisor({
+      dataDir,
+      ctx,
+      credentials: vault,
+      fetchImpl,
+      disableRealtime: true,
+      createDshHost: () => makeFakeDsh(),
+    })
+
+    const { account } = await supervisor.createAccount({
+      revision: supervisor.registry.getServerConfig().revision,
+      account: {
+        label: 'Rev Bot',
+        token: 'bf_revision_token_1234567890',
+        cwd: dataDir,
+      },
+    })
+    await supervisor.start()
+
+    // 1. Aggregate accountRevision succeeds for saveServerEndpoint, updateAccount,
+    //    setAccountEnabled, saveAccountRules, reconnectAccount, updateBotCommands.
+    const agg0 = supervisor.overview().accountRevision
+    supervisor.saveServerEndpoint({
+      endpoint: 'https://octo.example.com/api',
+      revision: agg0,
+    })
+    assert.equal(supervisor.registry.getServerConfig().endpoint, 'https://octo.example.com/api')
+
+    const agg1 = supervisor.overview().accountRevision
+    assert.notEqual(agg1, agg0)
+    await supervisor.updateAccount(account.id, {
+      revision: agg1,
+      account: { label: 'Rev Bot Updated' },
+    })
+    assert.equal(supervisor.registry.requireEntry(account.id).account.label, 'Rev Bot Updated')
+
+    const agg2 = supervisor.overview().accountRevision
+    await supervisor.saveAccountRules(account.id, {
+      revision: agg2,
+      settings: { maxConcurrentTurns: 2 },
+    })
+    assert.equal(supervisor.registry.requireEntry(account.id).account.maxConcurrentTurns, 2)
+
+    const agg3 = supervisor.overview().accountRevision
+    await supervisor.setAccountEnabled(account.id, false, agg3)
+    assert.equal(supervisor.registry.requireEntry(account.id).account.enabled, false)
+
+    const agg4 = supervisor.overview().accountRevision
+    await supervisor.setAccountEnabled(account.id, true, agg4)
+    assert.equal(supervisor.registry.requireEntry(account.id).account.enabled, true)
+
+    const agg5 = supervisor.overview().accountRevision
+    await supervisor.reconnectAccount(account.id, agg5)
+    const cmdRes = await supervisor.updateBotCommands(account.id, 'publish', agg5)
+    assert.equal(cmdRes.ok, true)
+
+    // 2. Per-entity revision UUID also succeeds.
+    const entityRev = supervisor.registry.requireEntry(account.id).revision
+    await supervisor.updateAccount(account.id, {
+      revision: entityRev,
+      account: { label: 'Rev Bot Entity' },
+    })
+    assert.equal(supervisor.registry.requireEntry(account.id).account.label, 'Rev Bot Entity')
+
+    const serverRev = supervisor.registry.getServerConfig().revision
+    supervisor.saveServerEndpoint({
+      endpoint: 'https://im.deepminer.com.cn/api',
+      revision: serverRev,
+    })
+
+    // 3. Stale aggregate hash & stale entity UUID MUST fail closed!
+    assert.throws(
+      () => supervisor.saveServerEndpoint({ endpoint: 'https://evil.example.com/api', revision: agg0 }),
+      (err) => err.code === 'settings_changed',
+    )
+    await assert.rejects(
+      () => supervisor.updateAccount(account.id, { revision: entityRev, account: { label: 'Stale' } }),
+      (err) => err.code === 'account_changed',
+    )
+    await assert.rejects(
+      () => supervisor.saveAccountRules(account.id, { revision: agg1, settings: { maxConcurrentTurns: 3 } }),
+      (err) => err.code === 'settings_changed',
+    )
+    await assert.rejects(
+      () => supervisor.setAccountEnabled(account.id, false, agg1),
+      (err) => err.code === 'account_changed',
+    )
+    await assert.rejects(
+      () => supervisor.reconnectAccount(account.id, agg1),
+      (err) => err.code === 'account_changed',
+    )
+    await assert.rejects(
+      () => supervisor.updateBotCommands(account.id, 'clear', agg1),
+      (err) => err.code === 'account_changed',
+    )
+    await assert.rejects(
+      () => supervisor.removeAccount(account.id, agg1),
+      (err) => err.code === 'account_changed',
+    )
+
+    // Removing with current aggregate accountRevision succeeds.
+    const latestAgg = supervisor.overview().accountRevision
+    const removed = await supervisor.removeAccount(account.id, latestAgg)
+    assert.equal(removed.ok, true)
+
+    await supervisor.stop()
+  })
+})
