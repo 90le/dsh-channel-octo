@@ -343,7 +343,8 @@ export function renderProgressFrame(input: ProgressFrameInput): RenderedProgress
     files > 0 ? `已发 ${files} 个文件` : '',
   ].filter(Boolean).join(' · ')
 
-  const detailText = input.phase !== 'completed' ? safeProgressText(input.detail, 160) : ''
+  const rawDetail = input.phase !== 'completed' ? safeProgressText(input.detail, 160) : ''
+  const detailText = rawDetail === label ? '' : rawDetail
   const noticeText = safeProgressText(input.notice, 160)
   const note = [noticeText, detailText].filter(Boolean).join(' · ')
 

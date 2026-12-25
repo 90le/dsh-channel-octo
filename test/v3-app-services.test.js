@@ -1030,4 +1030,67 @@ describe('v3 app services integration', () => {
     await supervisor.stop()
     await new Promise((r) => wss.close(r))
   })
+
+  it('options().policies reads DSH permissionPresets.names getter and maps legacy permission "default"', async () => {
+    const dir = makeTempDir()
+    const vault = makeMemoryVault()
+    const { fetchImpl } = makeFakeFetch()
+    const appliedPerms = []
+    const permSvc = {
+      get names() { return ['workspace-write', 'danger-full-access'] },
+      defaultPreset: 'workspace-write',
+      optionOf: (name) => ({ value: name, name: name === 'workspace-write' ? 'Workspace Write' : 'Full Access' }),
+      set: (_session, name) => {
+        if (name === 'default') throw new Error('permission: unknown preset "default"')
+        appliedPerms.push(name)
+      },
+      current: () => 'workspace-write',
+    }
+    const ctx = makeMockCtx(dir, { services: { credentials: vault, permissionPresets: permSvc } })
+    const registryDb = new RegistryDb(join(dir, 'registry.sqlite'))
+    const registry = new AccountRegistryService({ registry: registryDb, ctx, credentials: vault, fetchImpl, defaultCwd: dir })
+
+    const opts = await registry.options()
+    assert.deepEqual(opts.policies.map((p) => [p.id, p.label]), [
+      ['text-only', '仅文字（无工具）'],
+      ['workspace-write', 'Workspace Write'],
+      ['danger-full-access', 'Full Access'],
+    ])
+
+    const created = await registry.createAccount({
+      revision: registry.accountRevision(),
+      account: { label: 'Safe Default Bot', token: 'bf_safe_default_perm_1234', cwd: dir },
+    })
+    assert.equal(created.account.permission, 'text-only')
+
+    // DshHost with legacy saved permission: 'default' must NOT call permSvc.set(session, 'default').
+    const { DshHost } = await import('../src/infra/dsh/index.ts')
+    const host = new DshHost(
+      {
+        ...ctx,
+        on: () => () => {},
+        agents: {
+          get: () => undefined,
+          create: async ({ setup }) => {
+            const fakeAgent = {
+              id: 's1',
+              session: { id: 's1', seq: 0, header: { cwd: dir } },
+              status: 'idle',
+              whenIdle: async () => {},
+              followup: () => {},
+            }
+            await setup({ get: (k) => (k === 'tools' ? { guard: () => () => {} } : undefined) }, fakeAgent)
+            throw new Error('stop_after_setup')
+          },
+        },
+      },
+      dir,
+      30_000,
+      { permission: 'default' },
+    )
+    await assert.rejects(() => host.run({ session_id: 's1', created: false }, 'hi', () => {}, new AbortController().signal, undefined, undefined, 30_000, true))
+    assert.deepEqual(appliedPerms, ['workspace-write'])
+
+    registryDb.close()
+  })
 })

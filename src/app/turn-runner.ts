@@ -916,7 +916,15 @@ export class TurnRunner {
         }, new AbortController().signal).catch(() => {})
         turnHandle.finish('stopped', this.#now())
       } else {
-        const issue = error instanceof Error ? error.message.slice(0, 64) : 'turn_failed'
+        const msg = error instanceof Error ? error.message : 'turn_failed'
+        const causeMsg = error instanceof Error && error.cause instanceof Error
+          ? error.cause.message
+          : error instanceof Error && typeof error.cause === 'string'
+            ? error.cause
+            : ''
+        const combined = causeMsg ? `${msg}: ${causeMsg}` : msg
+        const issue = combined.slice(0, 128)
+        this.#log(`turn_failed: ${issue}`)
         markReview(issue)
         await this.#updateProgressCard(route, progress, reasoningId, account, 'error', startMs, {
           detail: PROGRESS_LABELS.error,

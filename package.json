@@ -1,6 +1,6 @@
 {
   "name": "dsh-channel-octo",
-  "version": "3.0.3",
+  "version": "3.0.4",
   "description": "Octo IM as a native DeepSeek Harness Web channel",
   "private": true,
   "license": "UNLICENSED",

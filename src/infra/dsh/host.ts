@@ -161,6 +161,7 @@ interface CompactionServiceLike {
 interface PermissionPresetsServiceLike {
   set?: (session: unknown, permission: string) => void
   current?: (session: unknown) => string | undefined
+  readonly defaultPreset?: string
 }
 
 interface UserQuestionsServiceLike {
@@ -413,7 +414,12 @@ export class DshHost {
       if (typeof service?.set !== 'function' || !agent?.session) {
         throw new Error('missing_host_permission')
       }
-      service.set(agent.session, permission)
+      // Older v3.0.0–3.0.3 saved accounts defaulted permission to 'default',
+      // which is not a valid preset name in DSH (known: workspace-write, danger-full-access).
+      // Let DSH use its own configured defaultPreset instead of crashing.
+      const target = permission === 'default' ? service.defaultPreset : permission
+      if (!target) return
+      service.set(agent.session, target)
     }
 
     const mountControls = (
@@ -765,7 +771,8 @@ export class DshHost {
         // NEVER mutate a Web-owned writer's permissions.
         if (permission) {
           const perms = ctx.get('permissionPresets') as PermissionPresetsServiceLike | undefined
-          if (perms?.current?.(agent.session) !== permission) {
+          const expected = permission === 'default' ? perms?.defaultPreset : permission
+          if (expected && perms?.current?.(agent.session) !== expected) {
             throw new Error('session_requires_owned_writer')
           }
         }

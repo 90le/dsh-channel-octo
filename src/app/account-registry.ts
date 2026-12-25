@@ -270,7 +270,7 @@ export class AccountRegistryService {
       ...(input.provider ? { provider: input.provider } : defaultModel?.provider ? { provider: defaultModel.provider } : {}),
       ...(input.model ? { model: input.model } : defaultModel?.model ? { model: defaultModel.model } : {}),
       ...(input.reasoningEffort ? { reasoningEffort: input.reasoningEffort } : {}),
-      permission: input.permission ?? 'default',
+      permission: input.permission ?? 'text-only',
       ...(input.agentPreset ? { agentPreset: input.agentPreset } : {}),
       toolScope: input.toolScope ?? 'private',
       senderPolicy: input.senderPolicy ?? 'octo',
@@ -552,25 +552,33 @@ export class AccountRegistryService {
     }
 
     const permSvc = this.#ctx?.get?.('permissionPresets') as {
-      names?: () => string[] | readonly string[]
-      optionOf?: (name: string) => { label?: string; disabled?: boolean } | undefined
+      readonly names?: readonly string[] | (() => readonly string[])
+      defaultPreset?: string
+      optionOf?: (name: string) => { value?: string; name?: string; label?: string; disabled?: boolean } | undefined
     } | undefined
-    if (typeof permSvc?.names === 'function') {
+    policies.push({ id: 'text-only', label: '仅文字（无工具）' })
+    const permNames: readonly string[] = Array.isArray(permSvc?.names)
+      ? permSvc.names
+      : typeof permSvc?.names === 'function'
+        ? permSvc.names() ?? []
+        : []
+    for (const name of permNames) {
+      if (typeof name !== 'string' || !name || name === 'text-only') continue
       try {
-        for (const name of permSvc.names() ?? []) {
-          const opt = permSvc.optionOf?.(name)
-          policies.push({
-            id: name,
-            label: opt?.label ?? name,
-            ...(opt?.disabled !== undefined ? { disabled: opt.disabled } : {}),
-          })
-        }
+        const opt = permSvc?.optionOf?.(name)
+        const label = typeof opt?.name === 'string' && opt.name
+          ? opt.name
+          : typeof opt?.label === 'string' && opt.label
+            ? opt.label
+            : name
+        policies.push({
+          id: name,
+          label,
+          ...(opt?.disabled !== undefined ? { disabled: opt.disabled } : {}),
+        })
       } catch {
-        // Degrade cleanly.
+        policies.push({ id: name, label: name })
       }
-    }
-    if (policies.length === 0) {
-      policies.push({ id: 'default', label: 'default' })
     }
 
     return { models, agentPresets, workspaces, policies }
