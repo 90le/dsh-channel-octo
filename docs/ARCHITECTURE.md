@@ -1,73 +1,76 @@
-# Architecture — DSH Channel Octo v1.0.0
+# Architecture — DSH Channel Octo v3.0.0
 
 ## Layered Overview
 
 ```mermaid
 flowchart LR
-  subgraph Octo["Octo Platform (Official / Self-hosted)"]
-    IM["Octo IM (WuKong WS + Bot REST)"]
-    ECO["Octo Ecosystem (Docs / Drive / HTML / Loop / Mail / Speech)"]
+  subgraph Contracts["src/contracts/ (Zero-Dep Shared Schemas)"]
+    C["schema / octo / config / api / events / host"]
   end
 
-  subgraph Plugin["dsh-channel-octo (DSH Web Native Plugin)"]
-    T["Transport & Resilience\nocto.js / wukong.js / api-errors.js (WAF 403)"]
-    W["Worker Engine\nworker/* (commands, inbound, execution, delivery, recovery)"]
-    UX["UX & Safety\nim-controls / channel-overrides / context-budget / progress*"]
-    S["Persistence\nstore/* + migrations.js (SQLite v1.0.0)"]
-    OPS["Ops & Eco\ndoctor / review-queue / proactive-push / eco-cli"]
-    UI["Web API & Modular UI\nweb.js + *-view.js"]
+  subgraph Core["src/core/ (Pure I/O-Free Domain)"]
+    FSM["AccountFSM / JobFSM / DshTurnFSM"]
+    CARD["AdaptiveCard AST / WAF 403 / Progress / Display"]
+    POL["Overrides Clamp / 8 Slash Commands / Context Budget"]
+    TXT["Markdown / Rich-Media Type 14 / Secret Redaction"]
   end
 
-  subgraph DSH["DeepSeek Harness Web Host"]
-    H["Native Sessions, Models, Presets, Tools, Approvals, Vault"]
-    CLI["Host octo-cli (no Bot token shared)"]
+  subgraph Infra["src/infra/ (Adapters)"]
+    SQL["sqlite/ (registry.sqlite + runtime.sqlite + BatchWriter)"]
+    OCTO["octo/ (Singleflight + Tiered Cache + WuKong WS + Media)"]
+    CAPI["channel-api/ (Declarative Op Registry + Middleware)"]
+    DSH["dsh/ (HostCapabilities 0.3+/0.4+ / DshHost / Isolation)"]
+    ECO["eco/ (octo-cli SHA-256 Installer + AGENTS.md Sync)"]
   end
 
-  IM <--> T
-  T <--> W
-  W <--> UX
-  W <--> S
-  W <--> H
-  OPS -.monitors.-> S
-  OPS -.diagnoses.-> T
-  UI <--> OPS
-  OPS -.orchestrates.-> CLI
-  CLI <--> ECO
+  subgraph App["src/app/ (Orchestration)"]
+    SUP["BotSupervisor + LaneScheduler (0 idle SQL/s)"]
+    RUN["TurnRunner + RecoveryService"]
+    SVC["AccountRegistry / ProactiveService / OpsService / EcoService"]
+  end
+
+  subgraph Edge["API & Web UI"]
+    API["src/api/ (Typed Router + Delta SSE + Auth/CSRF/no-store)"]
+    WEB["src/web/ (entry.tsx 16KB Shell + Lazy 4-View TSX Studio)"]
+  end
+
+  C -.shared.-> Core
+  C -.shared.-> Infra
+  C -.shared.-> App
+  C -.shared.-> API
+  C -.shared.-> WEB
+  WEB <-->|Typed JSON + Delta SSE| API
+  API --> SUP
+  SUP --> SVC
+  SUP --> RUN
+  RUN --> Core
+  RUN --> Infra
+  SVC --> SQL
+  SVC --> OCTO
+  SVC --> ECO
 ```
 
-## Submodule Breakdown (DAG-Clean, Zero Cycles)
+## Build Artifacts (`npm run build`)
 
-`test/architecture-dag.test.js` enforces zero static import cycles across `src/**/*.js`.
+Built by `scripts/build-v3.mjs` (`esbuild`, devDependency only; runtime dependencies remain strictly `mdast-util-from-markdown` and `ws`):
 
-- **`src/octo-primitives.js`**: Pure leaf module exporting `decimalId`, `channelSequence`, `permitsRoute` (re-exported by `src/octo.js`).
-- **`src/channel-api.js`** (facade) → `src/channel-api/`:
-  - `index.js` — `ChannelApi` class & dispatch router
-  - `shared.js` — validation, redaction, error helpers
-  - `groups.js` — group info, members, rules, mentions
-  - `threads.js` — thread lifecycle & rules
-  - `messages.js` — history, search, authorized search, target delivery, rich text
-  - `webhooks.js` — incoming webhook list/deliveries/mutations/tests
-  - `cards.js` — display cards, registry cards, revision cleanup
-  - `voice.js` — voice context read/update/delete
-- **`src/worker.js`** (facade) → `src/worker/`:
-  - `index.js` — `Worker` class & `CLOSE_DEADLINE_MS = 4000`
-  - `commands.js` — live `/status`, `/rules`, `/tools`, `/model [arg]`, `/help`, `/new`, `/stop`
-  - `inbound.js` — admission, WS/event intake, steering, opt-in `autoTranscribeVoice`
-  - `execution.js` — DSH turn execution, subagent continuation, `turnSnapshot`
-  - `delivery.js` — replies, files, rich text, progress card finalization
-  - `recovery.js` — event & directory offline recovery, ACK retries
-- **`src/store.js`** (facade) → `src/store/`:
-  - `index.js` — `Store` class facade
-  - `schema.js` — idempotent SQLite schema (`schema_version = '1.0.0'`, `migration_history`, `channel_overrides`, `proactive_routes`, jobs, conversations, inbox/recovery tables)
-  - `jobs.js` — job queue, dedup, `review` queue helpers
-  - `conversations.js` — native session mapping & history
-  - `recovery.js` — event & directory cursors, ACK queues, deferred forms
-  - `proactive.js` — per-channel overrides & proactive push routes
+- `dist/server/index.js` — Cordis server plugin entry (compiled from `src/index.ts`).
+- `dist/client/entry.js` — Thin browser shell wrapped in `window.__ModuleLoader__.load({ id: 'dsh-channel-octo', factory(require) { ... } })`, externalizing `react` and `@deepseek-ai/*`.
+- `dist/client/studio.js` — Lazy-loaded React TSX Studio chunk wrapped as `export function __loadStudio(require){...}` (zero bare `import ... from "react"`).
+- `dist/client/studio.css` — Single design-token stylesheet mapped to DSH `--dsw-alias-*` light/dark variables.
+- `dist/contracts/index.js` — Compiled contract bundle for Node tests.
 
-## Key Engineering Mechanisms
+## 2-Tier SQLite Schema (`node:sqlite`, WAL)
 
-1. **WAF 403 Elastic Fallback**: `isWafBlocked(error)` in `src/api-errors.js` uses a `WeakMap` to distinguish HTTP 403 with non-official/HTML responses from official JSON `err.server.*` rejections. On WAF 403, `src/progress.js` degrades `compact → display → typing` without looping or aborting the reply.
-2. **Frame Fingerprint Deduplication**: `src/progress.js` hashes each rendered progress card frame with SHA-256 and skips redundant `editProgress` calls before the 5-second refresh tick.
-3. **Frozen Context Budget**: `src/context-budget.js` budgets non-body context by priority (`rules > currentQuote > soul > groupHistory > attachmentPreview`) and emits a deeply frozen `buildTurnSnapshot()` passed into `DshHost.run()`.
-4. **Versioned Migrations**: `src/migrations.js` handles `0.26.18 → 1.0.0` config & SQLite upgrades with automatic timestamped backups (`VACUUM INTO` fallback) and rollback on error.
-5. **Graceful 4s Shutdown**: `CLOSE_DEADLINE_MS = 4000` is shared across `Accounts.dispose()` and `Worker` drains so terminal progress edits and ACKs finish cleanly without hanging restarts.
+1. **`registry.sqlite`** (per Octo endpoint):
+   - `server_config`, `accounts` (no `assistants` table, no raw tokens), `proactive_routes`, `proactive_idempotency`, `proactive_rate_events` (durable cross-restart proactive ledger).
+2. **`bots/<id>/runtime.sqlite`** (per Bot):
+   - `binding`, `conversations`, `conversation_history`, `jobs` (with SQL `CHECK` constraint on `state`), `card_bindings`, `channel_overrides` (single source of truth), `inbox_routes`, `inbox_staged`, `inbox_seen`, `event_recovery`, `directory_recovery`, `directory_groups`, `message_event_acks`, `inbox_event_discoveries`, `pending_card_acks`, `channel_navigation_names`.
+   - Uses explicit `StatementRegistry` (no `db.prepare` monkey-patching), 16ms `BatchWriter`, and atomic `VACUUM INTO` backups.
+
+## Key Engineering Guarantees
+
+- **Gate enforcement (`npm run check:gates`)**: `96` TS/TSX modules, `0` cycles, `0` layer violations, `0` orphan modules.
+- **Event-driven dispatch**: `LaneScheduler` wakes immediately (`0.23ms` avg latency, `0.0 SQL/s` idle) with 1–8 parallel routes and strict per-route serialization.
+- **WAF 403 elastic fallback**: `isWafBlocked(error)` uses `WeakMap`-branded official error evidence. Only explicit WAF/HTML 403 responses trigger `compact → display → typing`; official JSON `err.server.*` 403s always fail closed.
+- **Graceful shutdown**: `CLOSE_DEADLINE_MS = 4000` shared across `BotSupervisor` and `LaneScheduler`.

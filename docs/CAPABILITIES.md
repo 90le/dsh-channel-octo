@@ -1,4 +1,4 @@
-# Capabilities & Boundaries — v1.0.0
+# Capabilities & Boundaries — v3.0.0
 
 ## Bot Kinds
 
@@ -6,37 +6,42 @@
 |---|---|---|
 | Direct messages (DM) | Supported (allowlist or Octo friends/owner) | Supported (server-managed authorized DM only) |
 | Groups & threads | Supported (allowlist or joined, `@Bot` or Octo ambient) | Not supported by Octo Bot API |
-| Channel API operations | 66+ operations (`src/channel-api/`) | 15 DM-scoped operations |
+| Channel API operations | Declarative registry (`src/infra/channel-api/`) | Authorized DM-scoped subset only |
 | Native command menu publish | Supported | Not supported by Octo API |
 | `autoTranscribeVoice` (opt-in) | Supported (with `allowFiles: true`) | Not supported |
-| Progress cards, forms, questions, approvals | Supported | Supported (DM) |
+| Progress cards, questions, approvals | Supported | Supported (DM) |
 
-## Core v1.0.0 Features
+## Core v3.0.0 Features
 
-- **Progress cards & WAF resilience**: Three expansion modes (`collapsed` / `list` / `all`), 0.23/0.24 tool Chinese labels, sanitized parameter summaries (relative filename, result count, HTTP status only), SHA-256 frame fingerprint dedup, and WAF 403 elastic fallback (`compact → display → typing`).
-- **Live slash command console** (`src/im-controls.js`, `src/worker/commands.js`):
+- **Progress cards & WAF resilience**: Three expansion modes (`collapsed` / `list` / `all`), concise running label (`正在处理`), SHA-256 frame fingerprint dedup, and WAF 403 elastic fallback (`compact → display → typing`). Official JSON 403s always fail closed.
+- **8 safe slash commands** (`src/core/policy/commands.ts`, `src/app/turn-runner.ts`):
   - `/help` — Show available commands
   - `/status` — Live Bot identity, transport, model/preset/cwd, active/queued counts, recovery & WAF status
   - `/rules` — Current channel effective rules source (`independent` / `inherited`) & length summary
   - `/tools` — Current session effective permission level, `toolScope`, and mounted tool count
-  - `/model [arg]` — Inspect current model/preset, or set a validated per-channel override (authorized operator/owner only)
-  - `/new` — Start a new native DSH session
+  - `/model [arg]` — Inspect current model/preset, or set a validated per-channel override (owner/operator only)
+  - `/new` — Open a **clean** fresh native DSH session (no handoff summary)
+  - `/compact` — Invoke DSH native session compaction (`compactManual` / `compactIfNeeded`)
   - `/stop` — Cancel the caller's active turn in this channel (bypasses queue)
-  - Multi-segment POSIX absolute paths (e.g. `/srv/project/AGENTS.md ...`) pass through as ordinary text.
-- **Per-channel overrides** (`src/channel-overrides.js`): Override `provider`, `model`, `reasoningEffort`, `agentPreset`, `soul`, `progressExpansion`, `autoTranscribeVoice`, `timeoutMs`, and `threadRuleMode` per `channel_id`. Strictly clamped to account `hostPermissions` and `toolScope`.
-- **Context budget & frozen snapshot** (`src/context-budget.js`): Priority truncation (`rules > currentQuote > soul > groupHistory > attachmentPreview`) with deeply frozen `buildTurnSnapshot()`.
-- **Opt-in voice auto-transcription**: Disabled by default (`autoTranscribeVoice: false`). When enabled on User Bot with `allowFiles: true`, inbound voice messages are transcribed before entering the model; failures fall back gracefully without blocking the turn.
-- **Controlled proactive push** (`src/proactive-push.js`): Explicitly registered routes only, with rate limits, quiet hours, idempotency-key deduplication, and live permission checks before send.
-- **Doctor panel** (`src/doctor.js`, `src/doctor-view.js`): Strictly read-only green/yellow/red diagnostics for Bot identity, transport, card/WAF health, media origins, SQLite stats, workspace, and model readiness.
-- **Review queue & backup** (`src/review-queue.js`, `src/review-view.js`): Sanitized `review` task viewer, dismiss/archive, manual requeue **only** for explicitly unexecuted jobs (`attempts === 0`, no `result_id`), redacted config export/import, and pre-upgrade idle check + atomic SQLite backup.
-- **Octo CLI eco workbench** (`src/eco-cli.js`, `src/eco-view.js`): Read-only `octo-cli` detector (zero credential reads) and `SKILL.md` / `AGENTS.md` snippet generator for Docs, Drive, HTML, Loop, Mail, Marketplace, and Messaging.
+  - Multi-segment POSIX absolute paths pass through as ordinary text.
+- **Per-channel overrides** (`src/core/policy/overrides.ts`, `runtime.sqlite`): Override `provider`, `model`, `reasoningEffort`, `agentPreset`, `soul`, `progressExpansion`, `autoTranscribeVoice`, `timeoutMs`, and `threadRuleMode` per `channel_id`. Structurally forbids widening `permission`, `hostPermissions`, `toolScope`, `allowedUids`, `senderPolicy`, or `channelPolicy`.
+- **Rich media (type 14)**: `composeRichMediaPlan()` combines multi-image + text replies automatically inside Octo's payload budget.
+- **Opt-in voice auto-transcription**: Disabled by default (`autoTranscribeVoice: false`). Transcribes inbound voice messages on User Bot with `allowFiles: true`, falling back to DSH host STT when configured.
+- **Durable proactive push** (`src/app/proactive-service.ts`, `registry.sqlite`): Explicit route registration, sliding-window rate limits, quiet hours, 24h idempotency keys, and in-flight claims persisted in SQLite across restarts.
+- **Doctor, Review Queue & Backups** (`src/app/ops-service.ts`): Read-only health checks reporting real card/WAF status; sanitized review queue (requeue strictly only when `attempts === 0 && !result_id`); redacted config export/import; idle check + atomic `VACUUM INTO` backups.
+- **Octo CLI eco workbench** (`src/infra/eco/eco-cli.ts`): 60s cached `octo-cli` detector (no-shell `execFile`, zero credential reads), GitHub SHA-256 verified installer/updater, and multi-workspace atomic `AGENTS.md` sync.
+
+## Removed in v3.0.0
+
+To keep the codebase lean, auditable, and strictly DSH-native, the following legacy features were intentionally removed:
+- Incoming Webhook management & in-chat Webhook approval flow
+- OBO user-impersonation send & deferred multi-turn forms
+- `/new` handoff summaries (`handoff-summary`)
+- `eco-cards`, `assistants` dual-track model, `octo-text` preset, and DSH `0.2.x` compatibility hacks
 
 ## Known Octo Server Boundaries
-
-These require Octo Server APIs that do not exist for Bot tokens (we do not spoof user sessions):
 
 - Thread rename, manual unarchive, clearing thread rules via Bot `PUT` (empty body rejected)
 - Message reactions, pins, message delete/recall, reading card revision history
 - Native Bearer token-by-token text streaming (progress cards + final text are used instead)
 - Arbitrary interactive Registry templates beyond what the deployment publishes
-- Global un-scoped chat discovery or user-impersonation without explicit OBO grants and contract verification
