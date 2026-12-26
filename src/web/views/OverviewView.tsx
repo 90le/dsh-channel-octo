@@ -46,6 +46,7 @@ export interface OverviewViewProps {
   readonly onNavigate: (tab: StudioTab) => void
   readonly onAddBot: () => void
   readonly onOpenSession?: (sessionId: string) => void
+  readonly getSessionTitle?: (sessionId: string) => string | undefined
 }
 
 export function OverviewView({
@@ -58,6 +59,7 @@ export function OverviewView({
   onNavigate,
   onAddBot,
   onOpenSession,
+  getSessionTitle,
 }: OverviewViewProps) {
   const step1Done = accounts.length > 0
   const step2Done = accounts.some((a) => a.config !== null)
@@ -213,39 +215,49 @@ export function OverviewView({
               description={t('recentEmptyDesc')}
             />
           }
-          renderItem={(conv) => (
-            <div className="dsho-v3-conv-row">
-              <div className="dsho-v3-conv-info">
-                <span className="dsho-v3-conv-title">
-                  {conv.name || conv.address}
-                </span>
-                <span className="dsho-v3-conv-meta">
-                  <span>{conv.accountLabel}</span>
-                  <span>·</span>
-                  <span>{channelTypeLabel(t, conv.type)}</span>
-                  {conv.groupName && (
-                    <>
-                      <span>·</span>
-                      <span>{conv.groupName}</span>
-                    </>
+          renderItem={(conv) => {
+            const dshTitle = getSessionTitle?.(conv.id)
+            const displayTitle = dshTitle || conv.name || conv.groupName || conv.address
+            return (
+              <div className="dsho-v3-conv-row">
+                <div className="dsho-v3-conv-info">
+                  <span className="dsho-v3-conv-title">
+                    {displayTitle}
+                  </span>
+                  <span className="dsho-v3-conv-meta">
+                    <span>{conv.accountLabel}</span>
+                    <span>·</span>
+                    <span>{channelTypeLabel(t, conv.type)}</span>
+                    {dshTitle && conv.name && conv.name !== dshTitle && (
+                      <>
+                        <span>·</span>
+                        <span>{conv.name}</span>
+                      </>
+                    )}
+                    {conv.groupName && (
+                      <>
+                        <span>·</span>
+                        <span>{conv.groupName}</span>
+                      </>
+                    )}
+                    {conv.historical && <Pill>{t('historical')}</Pill>}
+                  </span>
+                </div>
+                <div className="dsho-v3-row">
+                  {conv.state && (
+                    <Badge tone={convTone(conv.state)}>
+                      {t(`conv_${conv.state}` as I18nKey)}
+                    </Badge>
                   )}
-                  {conv.historical && <Pill>{t('historical')}</Pill>}
-                </span>
+                  {onOpenSession && (
+                    <Button size="sm" onClick={() => onOpenSession(conv.id)}>
+                      {t('openSession')}
+                    </Button>
+                  )}
+                </div>
               </div>
-              <div className="dsho-v3-row">
-                {conv.state && (
-                  <Badge tone={convTone(conv.state)}>
-                    {t(`conv_${conv.state}` as I18nKey)}
-                  </Badge>
-                )}
-                {onOpenSession && (
-                  <Button size="sm" onClick={() => onOpenSession(conv.id)}>
-                    {t('openSession')}
-                  </Button>
-                )}
-              </div>
-            </div>
-          )}
+            )
+          }}
         />
       </section>
 

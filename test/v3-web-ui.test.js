@@ -20,6 +20,14 @@ import {
 import { ApiError, createApiClient } from '../src/web/store/api-client.ts'
 import { computeVirtualWindow } from '../src/web/components/virtual-math.ts'
 import { filterChannels } from '../src/web/components/channel-filter.ts'
+import {
+  filterSessionList,
+  filterTaskWorkspaces,
+  isSyntheticOctoWorkspace,
+  OCTO_FOLDER_PREFIX,
+  OCTO_PATH_PREFIX,
+  projectOctoWorkspaces,
+} from '../src/web/components/octo-tree-projection.ts'
 
 const root = resolve(fileURLToPath(import.meta.url), '../..')
 
@@ -320,6 +328,102 @@ describe('v3 VirtualList & ChannelPicker math', () => {
   })
 })
 
+describe('v3 native WorkspaceBrowser tree projection', () => {
+  const labels = {
+    dm: '私聊',
+    group: '群聊',
+    topic: '子区',
+    mainArea: '主群聊',
+    otherTopics: '其他子区',
+    botFallback: 'Bot',
+  }
+
+  it('projects single-bot DM, plain group, group with topics (main before topic), and orphan topic', () => {
+    const rows = [
+      { id: 's-dm', accountId: 'a1', accountLabel: 'Alpha', type: 1, address: 'u1', name: 'Alice', historical: false, updatedAt: 1000 },
+      { id: 's-g-solo', accountId: 'a1', accountLabel: 'Alpha', type: 2, address: 'g-solo', name: 'Solo Group', historical: false, updatedAt: 2000 },
+      { id: 's-topic', accountId: 'a1', accountLabel: 'Alpha', type: 5, address: 'g-mix____t1', groupId: 'g-mix', groupName: 'Mix Group', name: 'Release', historical: false, updatedAt: 3000 },
+      { id: 's-g-mix', accountId: 'a1', accountLabel: 'Alpha', type: 2, address: 'g-mix', groupName: 'Mix Group', name: 'Mix Group', historical: false, updatedAt: 4000 },
+      { id: 's-orphan', accountId: 'a1', accountLabel: 'Alpha', type: 5, address: 'orphan-no-sep', name: 'Loose Topic', historical: false, updatedAt: 5000 },
+    ]
+    const sessionById = Object.fromEntries(rows.map((r) => [r.id, { updatedAt: r.updatedAt }]))
+    const { items, defaultExpansion } = projectOctoWorkspaces(rows, sessionById, {
+      multiBot: false,
+      labels,
+      archivedOnly: false,
+    })
+
+    const byPath = new Map(items.map((f) => [f.path, f]))
+    assert.deepEqual(byPath.get(`${OCTO_PATH_PREFIX}dm`)?.sessionIds, ['s-dm'])
+    assert.equal(byPath.get(`${OCTO_PATH_PREFIX}dm`)?.title, '私聊')
+
+    // Plain group without topics must NOT create a redundant /main subfolder.
+    assert.deepEqual(byPath.get(`${OCTO_PATH_PREFIX}groups/group%3Ag-solo`)?.sessionIds, ['s-g-solo'])
+    assert.equal(byPath.has(`${OCTO_PATH_PREFIX}groups/group%3Ag-solo/main`), false)
+
+    // Group with topics creates /main and /topic:... and orders /main before /topic:...
+    const mainPath = `${OCTO_PATH_PREFIX}groups/group%3Ag-mix/main`
+    const topicPath = `${OCTO_PATH_PREFIX}groups/group%3Ag-mix/topic%3Ag-mix____t1`
+    assert.deepEqual(byPath.get(mainPath)?.sessionIds, ['s-g-mix'])
+    assert.deepEqual(byPath.get(topicPath)?.sessionIds, ['s-topic'])
+    const mainIdx = items.findIndex((f) => f.path === mainPath)
+    const topicIdx = items.findIndex((f) => f.path === topicPath)
+    assert.ok(mainIdx >= 0 && topicIdx > mainIdx, 'main folder must precede topic sibling')
+
+    // Orphan topic lands under groups/unknown.
+    assert.deepEqual(byPath.get(`${OCTO_PATH_PREFIX}groups/unknown`)?.sessionIds, ['s-orphan'])
+
+    // Every generated folder ID starts with OCTO_FOLDER_PREFIX and defaults to expanded.
+    for (const item of items) {
+      assert.equal(isSyntheticOctoWorkspace(item.workspaceId), true)
+      assert.ok(item.workspaceId.startsWith(OCTO_FOLDER_PREFIX))
+      assert.equal(defaultExpansion[item.workspaceId], true)
+    }
+    assert.equal(isSyntheticOctoWorkspace('ws-real-1'), false)
+  })
+
+  it('nests folders under bot:<accountId> in multi-bot mode and flattens archivedOnly', () => {
+    const rows = [
+      { id: 's1', accountId: 'bot-a', accountLabel: 'Alpha', type: 1, address: 'u1', historical: false, updatedAt: 1000 },
+      { id: 's2', accountId: 'bot-b', accountLabel: 'Beta', type: 5, address: 'g1____t1', groupId: 'g1', groupName: 'Team', name: 'Topic 1', historical: false, updatedAt: 2000 },
+    ]
+    const sessionById = { s1: { updatedAt: 1000 }, s2: { updatedAt: 2000 } }
+    const multi = projectOctoWorkspaces(rows, sessionById, { multiBot: true, labels, archivedOnly: false })
+    assert.ok(multi.items.some((f) => f.path === `${OCTO_PATH_PREFIX}bot%3Abot-a` && f.title === 'Alpha'))
+    assert.ok(multi.items.some((f) => f.path === `${OCTO_PATH_PREFIX}bot%3Abot-b/groups/group%3Ag1/topic%3Ag1____t1` && f.sessionIds.includes('s2')))
+
+    const archived = projectOctoWorkspaces(rows, sessionById, {
+      multiBot: true,
+      labels,
+      archivedOnly: true,
+      archivedIds: ['s2'],
+    })
+    assert.equal(archived.items.length, 1)
+    assert.equal(archived.items[0].title, 'Beta / 群聊 / Team / Topic 1')
+    assert.deepEqual(archived.items[0].sessionIds, ['s2'])
+  })
+
+  it('preserves referential identity in filterSessionList and filterTaskWorkspaces when unchanged', () => {
+    const rawSessions = { ids: ['a', 'b'], byId: { a: { id: 'a' }, b: { id: 'b' } } }
+    assert.equal(filterSessionList(rawSessions, () => true), rawSessions)
+    const filtered = filterSessionList(rawSessions, (id) => id === 'b')
+    assert.deepEqual(filtered.ids, ['b'])
+    assert.deepEqual(Object.keys(filtered.byId), ['b'])
+
+    const rawWs = {
+      items: [
+        { workspaceId: 'empty', sessionIds: [] },
+        { workspaceId: 'local', sessionIds: ['l1'] },
+        { workspaceId: 'mixed', sessionIds: ['l1', 'o1'] },
+        { workspaceId: 'octo-only', sessionIds: ['o1', 'o2'] },
+      ],
+    }
+    assert.equal(filterTaskWorkspaces(rawWs, () => false), rawWs)
+    const wsFiltered = filterTaskWorkspaces(rawWs, (id) => id.startsWith('o'))
+    assert.deepEqual(wsFiltered.items.map((w) => w.workspaceId), ['empty', 'local', 'mixed'])
+  })
+})
+
 describe('v3 web bundle & static hygiene', () => {
   it('builds dist/client/entry.js (<30 KB, ModuleLoader wrapped, no react) and studio.{js,css}', () => {
     execFileSync(process.execPath, [resolve(root, 'scripts/build-v3.mjs')], { cwd: root, stdio: 'pipe' })
@@ -340,6 +444,8 @@ describe('v3 web bundle & static hygiene', () => {
     assert.match(entrySrc, /^window\.__ModuleLoader__\.load\(\{id:'dsh-channel-octo'/)
     assert.ok(entrySrc.includes('__dshNativeTabs'), 'entry.js must expose cooperative __dshNativeTabs')
     assert.ok(entrySrc.includes('data-octo-sidebar-tab'), 'entry.js must include OctoSidebarTab')
+    assert.ok(entrySrc.includes('octo-channel:/'), 'entry.js must include virtual octo-channel:/ tree paths')
+    assert.ok(entrySrc.includes('dsh-octo:'), 'entry.js must include dsh-octo: synthetic workspace guard')
     assert.match(entrySrc, /require\(["']react["']\)/)
     assert.equal(entrySrc.includes('react.production.min'), false)
     assert.equal(entrySrc.includes('MutationObserver'), false)

@@ -87,6 +87,7 @@ interface StudioModule {
     store: StudioStore
     getLang: () => Lang
     onOpenSession?: (sessionId: string) => void
+    getSessionTitle?: (sessionId: string) => string | undefined
   }) => ComponentType
 }
 
@@ -203,6 +204,10 @@ export function apply(ctx: ContextWithEffect): void {
     ctx.uiWorkspace?.openSession?.(sessionId)
   }
 
+  const getSessionTitle = (id: string) => (
+    ctx.sessions?.list?.getSnapshot?.()?.byId?.[id]?.title?.trim() || undefined
+  )
+
   const loadStudio = (version: string): Promise<ComponentType> => {
     ensureStudioCss(version)
     if (loadedStudio) return Promise.resolve(loadedStudio)
@@ -214,7 +219,7 @@ export function apply(ctx: ContextWithEffect): void {
         if (typeof resolved.createStudioApp !== 'function') {
           throw new Error('studio_module_invalid')
         }
-        const Comp = resolved.createStudioApp({ store, getLang, onOpenSession: openSession })
+        const Comp = resolved.createStudioApp({ store, getLang, onOpenSession: openSession, getSessionTitle })
         loadedStudio = Comp
         return Comp
       })

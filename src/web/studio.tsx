@@ -31,6 +31,7 @@ export interface StudioProps {
   readonly api?: ApiClient
   readonly initialTab?: StudioTab
   readonly onOpenSession?: (sessionId: string) => void
+  readonly getSessionTitle?: (sessionId: string) => string | undefined
   readonly onRefresh?: () => Promise<void> | void
 }
 
@@ -41,6 +42,7 @@ export function OctoStudio({
   api: externalApi,
   initialTab = 'overview',
   onOpenSession,
+  getSessionTitle,
   onRefresh,
 }: StudioProps) {
   const t = useMemo(() => makeTranslator(lang), [lang])
@@ -217,6 +219,7 @@ export function OctoStudio({
               onNavigate={setTab}
               onAddBot={openAddBot}
               onOpenSession={onOpenSession}
+              getSessionTitle={getSessionTitle}
             />
           )}
 
@@ -282,6 +285,7 @@ export interface StudioAppOptions {
   readonly api?: ApiClient
   readonly getLang: () => Lang
   readonly onOpenSession?: (sessionId: string) => void
+  readonly getSessionTitle?: (sessionId: string) => string | undefined
   readonly initialTab?: StudioTab
 }
 
@@ -296,6 +300,7 @@ export function createStudioApp(options: StudioAppOptions) {
         api={api}
         initialTab={options.initialTab}
         onOpenSession={options.onOpenSession}
+        getSessionTitle={options.getSessionTitle}
         onRefresh={() => options.store.refresh(api, { force: true })}
       />
     )
