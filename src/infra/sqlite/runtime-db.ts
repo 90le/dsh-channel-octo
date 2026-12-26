@@ -429,8 +429,12 @@ export class RuntimeDb {
 
   sessionRoutes(): Array<{ id: string; route: string; updatedAt: number }> {
     return this.stmts.allRows<{ id: string; route: string; updatedAt: number }>(
-      `SELECT session_id AS id, sender AS route, last_ms AS updatedAt FROM conversations WHERE created = 1
-       UNION ALL SELECT session_id AS id, sender AS route, last_ms AS updatedAt FROM conversation_history
+      `SELECT id, route, MAX(updatedAt) AS updatedAt FROM (
+         SELECT session_id AS id, sender AS route, last_ms AS updatedAt FROM conversations WHERE created = 1
+         UNION ALL
+         SELECT session_id AS id, sender AS route, last_ms AS updatedAt FROM conversation_history
+       )
+       GROUP BY id
        ORDER BY updatedAt DESC`,
     )
   }
@@ -478,6 +482,7 @@ export class RuntimeDb {
         const route = `${row.channel_type}:${row.channel_id ?? row.sender}`
         if (!latestByRoute.has(route)) {
           latestByRoute.set(route, { session_id: row.session_id, last_ms: row.received_ms || Date.now() })
+          continue
         }
         if (known.has(row.session_id)) continue
         known.add(row.session_id)
@@ -501,12 +506,23 @@ export class RuntimeDb {
             latest.session_id,
             latest.last_ms,
           )
+          restored += 1
         } else if (active.session_id === latest.session_id && active.created === 0) {
           this.stmts.run(
             'UPDATE conversations SET created = 1 WHERE sender = ? AND session_id = ?',
             route,
             latest.session_id,
           )
+          restored += 1
+        } else if (active.session_id !== latest.session_id && !known.has(latest.session_id)) {
+          known.add(latest.session_id)
+          this.stmts.run(
+            'INSERT INTO conversation_history(sender, session_id, last_ms) VALUES (?, ?, ?)',
+            route,
+            latest.session_id,
+            latest.last_ms,
+          )
+          restored += 1
         }
       }
       return restored
