@@ -40,6 +40,7 @@ import {
   parseRouteKey,
   parseSafeCommand,
   permitsRoute,
+  progressToolLabel,
   redactSecrets,
   renderDisplayCard,
   renderProgressFrame,
@@ -48,6 +49,7 @@ import {
   routeKey,
   ruleScope,
   textSegments,
+  unwrapOctoCardReply,
   utf8ByteLength,
   validBotIdentity,
   validToken,
@@ -417,4 +419,32 @@ test('progress cards: zero DSH wording and minimal/standard/detailed live dashbo
   assert.ok(detJson.includes('report.pdf'))
   assert.ok(detJson.includes('工具执行'))
   assert.ok(detJson.includes('文件交付'))
+
+  // Friendly Chinese tool labels for Octo channel tools
+  assert.equal(progressToolLabel('octo_messages_send_target_file'), '向其他会话发送文件')
+  assert.equal(progressToolLabel('octo_groups_members'), '查询群成员')
+  assert.equal(progressToolLabel('octo_cards_registry_send'), '发送卡片')
+})
+
+test('unwrapOctoCardReply: unwraps accidental bare/fenced card JSON and leaves normal text/JSON alone', () => {
+  const bare = unwrapOctoCardReply('{"title":"随机 MD 已发","text":"文件在下方。"}')
+  assert.equal(bare.unwrapped, true)
+  assert.equal(bare.title, '随机 MD 已发')
+  assert.equal(bare.text, '**随机 MD 已发**\n\n文件在下方。')
+
+  const fenced = unwrapOctoCardReply('```octo-card\n{"title":"摘要","text":"一切正常"}\n```')
+  assert.equal(fenced.unwrapped, true)
+  assert.equal(fenced.text, '**摘要**\n\n一切正常')
+
+  const textOnly = unwrapOctoCardReply('{"text":"只有正文"}')
+  assert.equal(textOnly.unwrapped, true)
+  assert.equal(textOnly.text, '只有正文')
+
+  const normalText = unwrapOctoCardReply('普通回复内容')
+  assert.equal(normalText.unwrapped, false)
+  assert.equal(normalText.text, '普通回复内容')
+
+  const otherJson = unwrapOctoCardReply('{"id":123,"name":"api-response","text":"keep"}')
+  assert.equal(otherJson.unwrapped, false)
+  assert.equal(otherJson.text, '{"id":123,"name":"api-response","text":"keep"}')
 })

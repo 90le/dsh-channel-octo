@@ -31,6 +31,7 @@ import {
   renderProgressFrame,
   resolveChannelConfig,
   textSegments,
+  unwrapOctoCardReply,
   validateChannelOverride,
   type ProgressPhase,
   type ProgressTimelineEntry,
@@ -123,16 +124,42 @@ function toWafErrorLike(error: unknown): WafErrorLike {
 }
 
 const SAFE_COMMAND_HELP = [
-  '可用指令（v3.0 安全指令集）：',
-  '- `/help` — 显示本帮助信息',
-  '- `/status` — 查看当前 Bot 状态、会话与卡片健康度',
-  '- `/new` — 干净地开启新会话（不携带旧会话交接摘要）',
-  '- `/stop` — 立即停止当前频道正在执行的任务',
-  '- `/compact` — 压缩当前会话上下文',
+  '可用指令：',
+  '- `/help` — 查看帮助与使用说明',
+  '- `/status` — 查看当前机器人状态与今日统计',
+  '- `/new` — 开启全新的干净对话（不带旧上下文）',
+  '- `/stop` — 立即停止当前对话中正在运行的任务',
+  '- `/compact` — 压缩当前对话上下文以节省空间',
   '- `/rules` — 查看当前频道生效的规则摘要',
-  '- `/tools` — 查看当前账号工具权限与能力范围',
-  '- `/model [provider/model|reset]` — 查看或切换当前频道模型覆盖',
+  '- `/tools` — 查看当前权限与能力范围',
+  '- `/model [provider/model|reset]` — 查看或切换当前对话的模型',
+  '',
+  '提示：直接发送文件、图片或语音给我即可处理；让我发送文件时，我会把文件附在回复下方送达。',
 ].join('\n')
+
+function friendlyTurnError(issue: string): string {
+  const code = issue.split(':')[0]?.trim() ?? ''
+  switch (code) {
+    case 'session_timeout':
+      return '本次任务超时已自动结束，可以缩小范围或直接重试。'
+    case 'missing_host_model':
+      return '当前尚未配置可用模型，请先在工作台设置模型后再试。'
+    case 'session_busy':
+      return '当前对话正在处理上一条消息，请稍候再试或发送 /stop。'
+    case 'file_too_large':
+      return '文件超过大小限制，无法直接发送到会话中。'
+    case 'dsh_attachment_rejected':
+      return '附件格式或大小未通过校验，请换一个文件重试。'
+    case 'no_confirmed_final_text':
+      return '模型本次没有返回有效回复，可以重新发送一次。'
+    case 'send_unconfirmed':
+      return '回复发送状态未确认，已在工作台留档供核查。'
+    case 'model_configuration_changed':
+      return '模型配置已变更，请重新发送消息继续。'
+    default:
+      return PROGRESS_LABELS.error
+  }
+}
 
 export class TurnRunner {
   readonly accountId: string
@@ -357,12 +384,17 @@ export class TurnRunner {
         const current = this.#store.session(convKey, account.idleMinutes, nowMs, false)
         const m = this.#telemetry.metrics(nowMs)
         const health = this.getCardHealth()
+        const healthLabel = health.profile === 'typing'
+          ? '降级纯文本'
+          : health.wafBlockedCount > 0
+            ? `正常（已避让拦截 ${health.wafBlockedCount} 次）`
+            : '正常'
         const lines = [
-          `Bot：${account.label}（${account.botKind === 'app' ? 'App Bot' : 'User Bot'}）`,
-          `会话：\`${current.session_id}\``,
+          `机器人：${account.label}（${account.botKind === 'app' ? '应用机器人' : '用户机器人'}）`,
+          `当前会话：\`${current.session_id}\``,
           `模型：${account.provider && account.model ? `${account.provider}/${account.model}` : '宿主默认'}`,
-          `卡片：profile=${health.profile} · wafBlocks=${health.wafBlockedCount}`,
-          `24h 统计：total=${m.turnsTotal} · ok=${m.turnsSucceeded} · fail=${m.turnsFailed} · active=${m.activeTurns}`,
+          `状态卡片：${healthLabel}`,
+          `24 小时统计：共 ${m.turnsTotal} 轮 · 成功 ${m.turnsSucceeded} · 失败 ${m.turnsFailed} · 进行中 ${m.activeTurns}`,
         ]
         return await this.#deliverText(route, lines.join('\n'), signal)
       }
@@ -827,7 +859,6 @@ export class TurnRunner {
             channelType: job.channel_type,
             senderId: job.sender,
             taskContext: true,
-            authorCard: true,
             authorizeTools: () => account.permission !== 'text-only' && toolsAuthorized,
             ...(account.permission !== 'text-only' && toolsAuthorized
               ? { approval: { runId: job.message_id, requester: job.sender } }
@@ -840,7 +871,38 @@ export class TurnRunner {
                     execute: async (toolName, args, toolSignal) => {
                       const opName = mountedTools.opByToolName.get(toolName)
                       if (!opName) throw new Error('unknown_channel_tool')
-                      return this.#channelApi.dispatch(route, job.sender, opName, args, toolSignal)
+                      const verifyLive = (s: AbortSignal) => this.#api.verifyLiveAccess(
+                        botConfig,
+                        {
+                          sender: job.sender,
+                          channel_type: job.channel_type,
+                          channel_id: channelId,
+                          ambient: job.ambient === 1,
+                          message_id: job.message_id,
+                        },
+                        s,
+                      )
+                      return this.#channelApi.dispatch(route, job.sender, opName, args, toolSignal, {
+                        prepareFile: async (relPath, authorize, s) => {
+                          if (!account.allowFiles) throw new Error('files_disabled')
+                          await authorize()
+                          const file = await readDeliverable(account.cwd, relPath, s)
+                          const uploaded = await prepareAttachment(mediaCfg, file, s)
+                          return {
+                            type: (uploaded.type === 2 ? 2 : 8) as 2 | 8,
+                            url: uploaded.url,
+                            name: file.name,
+                            size: uploaded.size,
+                            ...(uploaded.width ? { width: uploaded.width } : {}),
+                            ...(uploaded.height ? { height: uploaded.height } : {}),
+                          }
+                        },
+                        richtextActive: () => !combinedSignal.aborted,
+                        authorizeRichtext: verifyLive,
+                        registryActive: () => !combinedSignal.aborted,
+                        authorizeRegistry: verifyLive,
+                        authorizeSharedSend: () => !combinedSignal.aborted && toolsAuthorized,
+                      })
                     },
                   },
                 }
@@ -1031,11 +1093,18 @@ export class TurnRunner {
       const members = job.channel_type === 1
         ? []
         : await this.#api.getGroupMembers(channelId.split('____')[0]!, combinedSignal).catch(() => [])
-      let finalReplyText = replyText
+      const unwrapped = unwrapOctoCardReply(replyText)
+      if (unwrapped.unwrapped) {
+        this.#log('reply_card_json_unwrapped')
+      }
+      let finalReplyText = unwrapped.text
+      if (preparedFiles.length > 0 && (!finalReplyText.trim() || finalReplyText.trim() === '已生成文件。')) {
+        finalReplyText = `已发送文件：${preparedFiles.map((f) => f.name).join('、')}`
+      }
       if (deliverables.length > 0 && !account.allowFiles) {
-        finalReplyText = `${replyText}\n\n（注：当前账号未启用文件附件收发，请在工作台开启「允许收发文件附件」。）`
+        finalReplyText = `${finalReplyText}\n\n（注：当前账号未启用文件附件收发，请在工作台开启「允许收发文件附件」。）`
       } else if (failedDeliverables.length > 0 && preparedFiles.length === 0) {
-        finalReplyText = `${replyText}\n\n（注：文件未能成功读取或上传：${failedDeliverables.join('、')}，请检查工作区路径与文件权限。）`
+        finalReplyText = `${finalReplyText}\n\n（注：文件未能成功读取或上传：${failedDeliverables.join('、')}，请检查工作区路径与文件权限。）`
       }
       const mentioned = finalMentions(finalReplyText, members)
       const plan = composeRichMediaPlan(mentioned.text, preparedFiles)
@@ -1124,7 +1193,7 @@ export class TurnRunner {
         this.#log(`turn_failed: ${issue}`)
         markReview(issue)
         await this.#updateProgressCard(route, progress, reasoningId, account, 'error', startMs, {
-          detail: PROGRESS_LABELS.error,
+          detail: friendlyTurnError(issue),
         }, new AbortController().signal).catch(() => {})
         turnHandle.finish('failed', this.#now())
       }

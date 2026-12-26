@@ -543,3 +543,42 @@ export function renderDisplayCard(
 
   return { frame, fallbacks }
 }
+
+/**
+ * Defensively unwrap an accidental `octo-card` / bare `{ title?, text }` JSON reply
+ * into readable Markdown so end users never see raw JSON blobs in IM chat.
+ */
+export function unwrapOctoCardReply(raw: string): {
+  readonly unwrapped: boolean
+  readonly title?: string
+  readonly text: string
+} {
+  const trimmed = raw.trim()
+  if (!trimmed) return { unwrapped: false, text: raw }
+  const fenced = trimmed.match(/^```(?:octo-card|json)?\s*\r?\n([\s\S]*?)\r?\n```$/i)
+  const candidate = fenced ? fenced[1]!.trim() : trimmed
+  if (!candidate.startsWith('{') || !candidate.endsWith('}')) {
+    return { unwrapped: false, text: raw }
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(candidate)
+  } catch {
+    return { unwrapped: false, text: raw }
+  }
+  if (!isPlainRecord(parsed)) return { unwrapped: false, text: raw }
+  const keys = Object.keys(parsed)
+  if (keys.length === 0 || keys.length > 2) return { unwrapped: false, text: raw }
+  if (!keys.every((k) => k === 'title' || k === 'text')) return { unwrapped: false, text: raw }
+  const text = parsed['text']
+  const title = parsed['title']
+  if (typeof text !== 'string' || !text.trim()) return { unwrapped: false, text: raw }
+  if (title !== undefined && typeof title !== 'string') return { unwrapped: false, text: raw }
+  const cleanTitle = typeof title === 'string' && title.trim() ? title.trim() : undefined
+  const cleanText = text.trim()
+  return {
+    unwrapped: true,
+    ...(cleanTitle !== undefined ? { title: cleanTitle } : {}),
+    text: cleanTitle ? `**${cleanTitle}**\n\n${cleanText}` : cleanText,
+  }
+}

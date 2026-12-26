@@ -21,6 +21,8 @@ export type SafeParseResult<T> =
 
 export interface Schema<T> {
   readonly _type?: T
+  readonly jsonSchema?: Record<string, unknown>
+  readonly isOptional?: boolean
   validate(input: unknown, path: string): T
   parse(input: unknown): T
   safeParse(input: unknown): SafeParseResult<T>
@@ -30,8 +32,13 @@ export type Infer<S> = S extends Schema<infer T> ? T : never
 
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
 
-function makeSchema<T>(validate: (input: unknown, path: string) => T): Schema<T> {
+function makeSchema<T>(
+  validate: (input: unknown, path: string) => T,
+  meta?: { readonly jsonSchema?: Record<string, unknown>; readonly isOptional?: boolean },
+): Schema<T> {
   return {
+    ...(meta?.jsonSchema !== undefined ? { jsonSchema: meta.jsonSchema } : {}),
+    ...(meta?.isOptional ? { isOptional: true } : {}),
     validate,
     parse(input: unknown): T {
       return validate(input, '')
@@ -127,6 +134,13 @@ export const s = {
         throw new SchemaValidationError('refinement_failed', path, opts.message)
       }
       return value
+    }, {
+      jsonSchema: {
+        type: 'string',
+        ...(opts.min !== undefined ? { minLength: opts.min } : {}),
+        ...(opts.max !== undefined ? { maxLength: opts.max } : {}),
+        ...(opts.pattern ? { pattern: opts.pattern.source } : {}),
+      },
     })
   },
 
@@ -145,6 +159,12 @@ export const s = {
         throw new SchemaValidationError('number_too_large', path)
       }
       return input
+    }, {
+      jsonSchema: {
+        type: 'number',
+        ...(opts.min !== undefined ? { minimum: opts.min } : {}),
+        ...(opts.max !== undefined ? { maximum: opts.max } : {}),
+      },
     })
   },
 
@@ -160,6 +180,12 @@ export const s = {
         throw new SchemaValidationError('number_too_large', path)
       }
       return input
+    }, {
+      jsonSchema: {
+        type: 'integer',
+        ...(opts.min !== undefined ? { minimum: opts.min } : {}),
+        ...(opts.max !== undefined ? { maximum: opts.max } : {}),
+      },
     })
   },
 
@@ -167,7 +193,7 @@ export const s = {
     return makeSchema<boolean>((input, path) => {
       if (typeof input !== 'boolean') throw new SchemaValidationError('expected_boolean', path)
       return input
-    })
+    }, { jsonSchema: { type: 'boolean' } })
   },
 
   literal<const T extends string | number | boolean | null>(expected: T): Schema<T> {
@@ -176,7 +202,7 @@ export const s = {
         throw new SchemaValidationError('literal_mismatch', path, `expected ${String(expected)}`)
       }
       return expected
-    })
+    }, { jsonSchema: { const: expected } })
   },
 
   enum<const T extends readonly [string | number, ...(string | number)[]]>(values: T): Schema<T[number]> {
@@ -186,7 +212,7 @@ export const s = {
         throw new SchemaValidationError('invalid_enum_value', path)
       }
       return input as T[number]
-    })
+    }, { jsonSchema: { enum: [...values] } })
   },
 
   array<T>(item: Schema<T>, opts: ArrayOptions = {}): Schema<T[]> {
@@ -199,6 +225,13 @@ export const s = {
         throw new SchemaValidationError('array_too_long', path)
       }
       return input.map((entry, idx) => item.validate(entry, joinPath(path, idx)))
+    }, {
+      jsonSchema: {
+        type: 'array',
+        ...(item.jsonSchema !== undefined ? { items: item.jsonSchema } : {}),
+        ...(opts.min !== undefined ? { minItems: opts.min } : {}),
+        ...(opts.max !== undefined ? { maxItems: opts.max } : {}),
+      },
     })
   },
 
@@ -227,6 +260,11 @@ export const s = {
         out[key] = valueSchema.validate(desc.value, joinPath(path, rawKey))
       }
       return out
+    }, {
+      jsonSchema: {
+        type: 'object',
+        additionalProperties: valueSchema.jsonSchema ?? true,
+      },
     })
   },
 
@@ -234,6 +272,13 @@ export const s = {
     const strict = opts.strict !== false
     const allowedKeys = Object.keys(shape)
     const allowedSet = new Set(allowedKeys)
+    const properties: Record<string, unknown> = {}
+    const required: string[] = []
+    for (const key of allowedKeys) {
+      const fieldSchema = shape[key]!
+      properties[key] = fieldSchema.jsonSchema ?? {}
+      if (!fieldSchema.isOptional) required.push(key)
+    }
     return makeSchema<InferObject<S>>((input, path) => {
       if (!isPlainObject(input)) throw new SchemaValidationError('expected_object', path)
       const ownKeys = Reflect.ownKeys(input)
@@ -257,6 +302,13 @@ export const s = {
         }
       }
       return out as InferObject<S>
+    }, {
+      jsonSchema: {
+        type: 'object',
+        properties,
+        ...(required.length > 0 ? { required } : {}),
+        additionalProperties: !strict,
+      },
     })
   },
 
@@ -264,13 +316,17 @@ export const s = {
     return makeSchema<T | undefined>((input, path) => {
       if (input === undefined) return undefined
       return inner.validate(input, path)
-    })
+    }, { jsonSchema: inner.jsonSchema, isOptional: true })
   },
 
   nullable<T>(inner: Schema<T>): Schema<T | null> {
     return makeSchema<T | null>((input, path) => {
       if (input === null) return null
       return inner.validate(input, path)
+    }, {
+      jsonSchema: inner.jsonSchema
+        ? { anyOf: [inner.jsonSchema, { type: 'null' }] }
+        : { type: 'null' },
     })
   },
 
@@ -288,10 +344,14 @@ export const s = {
         }
       }
       throw new SchemaValidationError('union_mismatch', path, lastError?.message)
+    }, {
+      jsonSchema: {
+        anyOf: variants.map((v) => v.jsonSchema ?? {}),
+      },
     })
   },
 
   unknown(): Schema<unknown> {
-    return makeSchema<unknown>((input) => input)
+    return makeSchema<unknown>((input) => input, { jsonSchema: {} })
   },
 }

@@ -182,22 +182,23 @@ export class ChannelApi {
       const toolName = normalized.startsWith('octo_') ? normalized : `octo_${normalized}`
       if (toolName.length > 64 || opByToolName.has(toolName)) continue
       opByToolName.set(toolName, op.name)
+      const params = op.input?.jsonSchema && op.input.jsonSchema['type'] === 'object'
+        ? op.input.jsonSchema
+        : { type: 'object', properties: {}, additionalProperties: true }
       specs.push({
         name: toolName,
         description: op.description,
-        parameters: {
-          type: 'object',
-          properties: {},
-          additionalProperties: true,
-        },
+        parameters: params,
       })
     }
 
     const guidance = specs.length > 0
       ? [
           '当前对话已挂载原生 Octo 频道工具（以 `octo_` 开头）。',
-          '当用户要求查询群/成员/子区/历史消息、修改群规则、发送展示卡片或转写语音时，优先调用对应的 `octo_*` 工具；',
-          '所有参数按 JSON 对象传入，结果以工具返回为准。',
+          '向**当前对话**发送文件或图片时，请直接调用工作区的 `present` 工具（频道会自动上传并附在回复正文**下方**，无需使用 `octo_messages_send_target_file`）；',
+          '`octo_messages_send_target_*` 仅用于向**其他**会话/群聊/联系人定向发送。',
+          '查询群/成员/子区/历史消息、修改群规则、发送展示卡片或转写语音时调用对应的 `octo_*` 工具；',
+          '回复用户时使用自然友好的 Markdown，不要向用户暴露内部工具名或底层接口术语。',
         ].join('')
       : ''
 

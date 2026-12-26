@@ -224,3 +224,26 @@ test('authorized search fails closed outside DM or when server lacks delegated s
     (err) => err instanceof ChannelApiError && err.code === 'owner_dm_required',
   )
 })
+
+test('buildToolSpecs exposes real JSON Schema parameters from contract definitions', () => {
+  const { request } = makeMockRequest({})
+  const api = new ChannelApi({
+    request,
+    config: { botUid: 'bot_u1', spaceId: 'space_1', botKind: 'user', ownerUid: 'owner_1', allowFiles: true },
+  })
+  const built = api.buildToolSpecs({ channel_type: 1, channel_id: 'owner_1' }, 'owner_1')
+  const searchSpec = built.specs.find((spec) => spec.name === 'octo_messages_search')
+  assert.ok(searchSpec, 'octo_messages_search must be exposed')
+  assert.equal(searchSpec.parameters.type, 'object')
+  assert.ok(Object.keys(searchSpec.parameters.properties).length > 0, 'search tool must expose real properties')
+  assert.ok('keyword' in searchSpec.parameters.properties)
+
+  const targetFileSpec = built.specs.find((spec) => spec.name === 'octo_messages_send_target_file')
+  assert.ok(targetFileSpec, 'octo_messages_send_target_file must be exposed for owner DM with allowFiles')
+  assert.ok('target' in targetFileSpec.parameters.properties)
+  assert.ok('path' in targetFileSpec.parameters.properties)
+  assert.ok(Array.isArray(targetFileSpec.parameters.required))
+  assert.ok(targetFileSpec.parameters.required.includes('target'))
+  assert.ok(targetFileSpec.parameters.required.includes('path'))
+  assert.ok(built.guidance.includes('present'))
+})

@@ -1591,11 +1591,87 @@ describe('v3 app services integration', () => {
 
     assert.equal(captured[0].toolsAllowed, true)
     assert.equal(captured[0].taskContext, true)
-    assert.equal(captured[0].authorCard, true)
+    assert.notEqual(captured[0].authorCard, true)
     assert.equal(captured[0].hasChannelTools, true)
     assert.equal(captured[0].hasApproval, true)
     assert.equal(captured[1].toolsAllowed, false)
     assert.equal(captured[1].hasApproval, false)
+
+    store.close()
+    reg.close()
+  })
+
+  it('TurnRunner unwraps accidental bare JSON card reply before sending to IM', async () => {
+    const dir = makeTempDir()
+    const reg = new RegistryDb(join(dir, 'registry.sqlite'))
+    const vault = makeMemoryVault()
+    const sentTexts = []
+    const { fetchImpl } = makeFakeFetch({
+      onSendMessage: (body) => {
+        if (body?.payload?.type === 1 && typeof body.payload.content === 'string') {
+          sentTexts.push(body.payload.content)
+        }
+      },
+    })
+    const ctx = makeMockCtx(dir, { services: { credentials: vault } })
+    const registry = new AccountRegistryService({ registry: reg, ctx, credentials: vault, fetchImpl, defaultCwd: dir })
+    const entry = await registry.createAccount({
+      revision: registry.accountRevision(),
+      account: { label: 'Unwrap Bot', token: 'bf_unwrap_123456', cwd: dir, permission: 'workspace-write', toolScope: 'owner' },
+    })
+    const store = new RuntimeDb(join(dir, 'runtime.sqlite'), entry.account.botUid)
+    const api = new OctoClient({ apiBase: 'https://im.deepminer.com.cn/api', token: 'bf_unwrap_123456', fetchImpl })
+    const channelApi = new ChannelApi({
+      request: (p, b, s, o) => api.requestRaw(p, b, s, o),
+      config: { botUid: entry.account.botUid, spaceId: entry.account.spaceId, botKind: 'user', ownerUid: 'owner_1' },
+    })
+    const runner = new TurnRunner({
+      accountId: entry.account.id,
+      getAccount: () => entry.account,
+      getBotConfig: () => ({
+        botUid: entry.account.botUid,
+        spaceId: entry.account.spaceId,
+        botKind: 'user',
+        ownerUid: 'owner_1',
+        transport: 'websocket',
+        senderPolicy: 'octo',
+        channelPolicy: 'joined',
+        mentionPolicy: 'octo',
+        allowFiles: true,
+        dmCommands: 'safe',
+        groupCommands: 'safe',
+        allowed: new Set(),
+        groups: new Set(),
+        threads: new Set(),
+      }),
+      getApiBase: () => 'https://im.deepminer.com.cn/api',
+      getToken: () => 'bf_unwrap_123456',
+      store,
+      api,
+      channelApi,
+      dsh: {
+        run: async (_s, _t, onCreated) => {
+          await onCreated()
+          return '{"title":"随机 MD 已发","text":"文件已发送在下方。"}'
+        },
+        compactSession: async () => ({ ok: true }),
+      },
+      telemetry: new AccountTelemetry(),
+    })
+
+    const origSend = api.send.bind(api)
+    api.send = async (channelId, text, ...rest) => {
+      sentTexts.push(text)
+      return origSend(channelId, text, ...rest)
+    }
+
+    const job = store.addJob('m_unwrap', { messageId: 'm_unwrap', sender: 'owner_1', text: 'send file', channelType: 1, channelId: 'owner_1', ambient: false }, 1000)
+    await runner.execute(store.getJob(job.seq), new AbortController().signal)
+
+    assert.equal(sentTexts.length, 1)
+    assert.equal(sentTexts[0].includes('{"title"'), false)
+    assert.ok(sentTexts[0].includes('**随机 MD 已发**'))
+    assert.ok(sentTexts[0].includes('文件已发送在下方。'))
 
     store.close()
     reg.close()
