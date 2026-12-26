@@ -1430,7 +1430,17 @@ describe('v3 app services integration', () => {
       listModels: async () => [{ provider: 'zai-coding-cn', id: 'glm-5.3-flash', name: 'GLM-5.3-Flash' }],
       resolveModelInfo: async (provider, model) => {
         if (provider === 'zai-coding-cn' && model === 'glm-5.3-flash') {
-          return { reasoning: { efforts: ['low', 'medium', 'high', 'max'], defaultEffort: 'medium' } }
+          return {
+            reasoning: {
+              efforts: [
+                { id: 'low', name: 'Low' },
+                { id: 'medium', name: 'Medium' },
+                { id: 'high', name: 'High' },
+                { id: 'max', name: 'Max' },
+              ],
+              defaultEffort: 'medium',
+            },
+          }
         }
         return undefined
       },

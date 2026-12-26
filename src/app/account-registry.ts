@@ -480,16 +480,25 @@ export class AccountRegistryService {
 
     const llm = this.#ctx?.get?.('llm') as {
       listProviders?: () => Promise<Array<{ id?: string; name?: string } | string>> | Array<{ id?: string; name?: string } | string>
-      listModels?: (provider?: string) => Promise<Array<{ id?: string; model?: string; provider?: string; label?: string; name?: string; reasoningEfforts?: string[]; reasoning?: { efforts?: readonly string[]; defaultEffort?: string } }>> | Array<{ id?: string; model?: string; provider?: string; label?: string; name?: string; reasoningEfforts?: string[]; reasoning?: { efforts?: readonly string[]; defaultEffort?: string } }>
-      resolveModelInfo?: (provider: string, model: string, signal?: AbortSignal) => Promise<{ reasoning?: { efforts?: readonly string[]; defaultEffort?: string } } | undefined>
+      listModels?: (provider?: string) => Promise<Array<{ id?: string; model?: string; provider?: string; label?: string; name?: string; reasoningEfforts?: ReadonlyArray<string | { id?: string }>; reasoning?: { efforts?: ReadonlyArray<string | { id?: string }>; defaultEffort?: string } }>> | Array<{ id?: string; model?: string; provider?: string; label?: string; name?: string; reasoningEfforts?: ReadonlyArray<string | { id?: string }>; reasoning?: { efforts?: ReadonlyArray<string | { id?: string }>; defaultEffort?: string } }>
+      resolveModelInfo?: (provider: string, model: string, signal?: AbortSignal) => Promise<{ reasoning?: { efforts?: ReadonlyArray<string | { id?: string; name?: string }>; defaultEffort?: string } } | undefined>
     } | undefined
 
     const seenModels = new Set<string>()
     const extractEfforts = (raw: unknown): string[] => {
       if (!Array.isArray(raw)) return []
-      return raw.filter((e): e is string => typeof e === 'string' && e.length > 0)
+      const out: string[] = []
+      for (const e of raw) {
+        const id = typeof e === 'string'
+          ? e
+          : (e && typeof e === 'object' && typeof (e as { id?: unknown }).id === 'string'
+              ? (e as { id: string }).id
+              : '')
+        if (id && !out.includes(id)) out.push(id)
+      }
+      return out
     }
-    const addModel = (item: { id?: string; model?: string; provider?: string; label?: string; name?: string; reasoningEfforts?: string[]; reasoning?: { efforts?: readonly string[]; defaultEffort?: string } }, fallbackProvider?: string): void => {
+    const addModel = (item: { id?: string; model?: string; provider?: string; label?: string; name?: string; reasoningEfforts?: ReadonlyArray<string | { id?: string }>; reasoning?: { efforts?: ReadonlyArray<string | { id?: string }>; defaultEffort?: string } }, fallbackProvider?: string): void => {
       const provider = typeof item.provider === 'string' && item.provider ? item.provider : (fallbackProvider ?? '')
       const model = typeof item.model === 'string' && item.model ? item.model : (typeof item.id === 'string' ? item.id : '')
       if (!provider || !model) return
