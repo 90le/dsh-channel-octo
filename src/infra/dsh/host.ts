@@ -658,7 +658,7 @@ export class DshHost {
                 !applies()
                   ? ''
                   : permission
-                    ? 'For an Octo action request, perform the work using the available tools before returning a final answer. A plan is not a result. If asked to send a generated file, use the DSH present tool to declare the actual workspace file before ending; keep the file in place until delivery. Explicitly report work that was blocked.'
+                    ? 'For an Octo action request, perform the work using the available tools before returning a final answer. A plan is not a result. If asked to send a generated file, use the present tool to declare the actual workspace file before ending; keep the file in place until delivery. Explicitly report work that was blocked.'
                     : channelNames.size
                       ? 'This turn can use ONLY its listed Octo current-channel tools. Use those tools for real group/member/thread/message operations, not DSH Agent Team operations. You cannot use workspace, terminal or file-generation tools. Complete the requested actions with the actual tools before the final answer; a plan is not a result. Report every denial or unsupported action honestly, without saying you will execute unavailable tools.'
                       : 'This Octo turn is in text-only mode. No tools or workspace actions are available. Do not claim that you checked, created, edited, or sent a file. Explain the limitation when asked to perform an action.',

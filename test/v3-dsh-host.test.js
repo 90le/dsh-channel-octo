@@ -841,4 +841,26 @@ describe('ApprovalAdapter & QuestionBridge (no deferred forms)', () => {
     assert.equal(endItem.target, 'turn-runner.ts')
     assert.equal(endItem.status, 'completed')
   })
+
+  it('readDeliverable accepts absolute paths inside cwd while rejecting paths outside cwd', async () => {
+    const { readDeliverable } = await import('../src/infra/dsh/media.ts')
+    const rootDir = mkdtempSync(join(tmpdir(), 'dsh-deliv-abs-'))
+    const outsideDir = mkdtempSync(join(tmpdir(), 'dsh-deliv-out-'))
+    try {
+      const insideFile = join(rootDir, 'report.txt')
+      const outsideFile = join(outsideDir, 'secret.txt')
+      writeFileSync(insideFile, 'hello deliverable', 'utf8')
+      writeFileSync(outsideFile, 'nope', 'utf8')
+
+      const ok = await readDeliverable(rootDir, insideFile)
+      assert.equal(ok.name, 'report.txt')
+      assert.equal(ok.bytes.toString('utf8'), 'hello deliverable')
+
+      await assert.rejects(() => readDeliverable(rootDir, outsideFile), /deliverable_outside_workspace/)
+      await assert.rejects(() => readDeliverable(rootDir, '../outside.txt'), /invalid_deliverable_path/)
+    } finally {
+      rmSync(rootDir, { recursive: true, force: true })
+      rmSync(outsideDir, { recursive: true, force: true })
+    }
+  })
 })

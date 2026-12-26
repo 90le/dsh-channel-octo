@@ -435,6 +435,84 @@ export class RuntimeDb {
     )
   }
 
+  latestJobStatesBySession(): Map<string, { state: JobState; issue?: string }> {
+    const map = new Map<string, { state: JobState; issue?: string }>()
+    const rows = this.stmts.allRows<{ session_id: string; state: JobState; issue: string | null }>(
+      `SELECT session_id, state, issue FROM jobs
+       WHERE session_id IS NOT NULL AND session_id != ''
+       ORDER BY seq DESC`,
+    )
+    for (const row of rows) {
+      if (!map.has(row.session_id)) {
+        map.set(row.session_id, {
+          state: row.state,
+          ...(row.issue ? { issue: row.issue } : {}),
+        })
+      }
+    }
+    return map
+  }
+
+  /**
+   * One-shot idempotent backfill: restore any `sent` jobs whose `session_id`
+   * was previously forgotten by premature `api-session/removed` events.
+   */
+  backfillSentSessions(): number {
+    return withTransaction(this.db, () => {
+      const rows = this.stmts.allRows<{
+        session_id: string
+        channel_type: ChannelType
+        channel_id: string | null
+        sender: string
+        received_ms: number
+      }>(
+        `SELECT session_id, channel_type, channel_id, sender, received_ms
+         FROM jobs
+         WHERE state = 'sent' AND session_id IS NOT NULL AND session_id != ''
+         ORDER BY seq DESC`,
+      )
+      const known = new Set(this.knownSessions())
+      let restored = 0
+      const latestByRoute = new Map<string, { session_id: string; last_ms: number }>()
+      for (const row of rows) {
+        const route = `${row.channel_type}:${row.channel_id ?? row.sender}`
+        if (!latestByRoute.has(route)) {
+          latestByRoute.set(route, { session_id: row.session_id, last_ms: row.received_ms || Date.now() })
+        }
+        if (known.has(row.session_id)) continue
+        known.add(row.session_id)
+        this.stmts.run(
+          'INSERT INTO conversation_history(sender, session_id, last_ms) VALUES (?, ?, ?)',
+          route,
+          row.session_id,
+          row.received_ms || Date.now(),
+        )
+        restored += 1
+      }
+      for (const [route, latest] of latestByRoute) {
+        const active = this.stmts.getRow<{ session_id: string; created: number }>(
+          'SELECT session_id, created FROM conversations WHERE sender = ?',
+          route,
+        )
+        if (!active) {
+          this.stmts.run(
+            'INSERT INTO conversations(sender, session_id, created, last_ms) VALUES (?, ?, 1, ?)',
+            route,
+            latest.session_id,
+            latest.last_ms,
+          )
+        } else if (active.session_id === latest.session_id && active.created === 0) {
+          this.stmts.run(
+            'UPDATE conversations SET created = 1 WHERE sender = ? AND session_id = ?',
+            route,
+            latest.session_id,
+          )
+        }
+      }
+      return restored
+    })
+  }
+
   // ---- Navigation names (BOTH Map and typed ChannelSummary[]!) ----
 
   rememberNavigationNames(entries: readonly [ChannelType, string, string][], batched = false): void {

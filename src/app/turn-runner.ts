@@ -73,7 +73,7 @@ export interface TurnRunnerOptions {
   readonly onCardOpened?: (messageId: string) => void
   readonly onCardClosed?: (messageId: string) => void
   readonly onMetricsChanged?: () => void
-  readonly onConversationChanged?: (sessionId: string, route: { channelType: ChannelType; channelId: string; state: string }) => void
+  readonly onConversationChanged?: (sessionId: string, route: { channelType: ChannelType; channelId: string; name?: string; state: string }) => void
   readonly onReviewChanged?: (reviewCount: number) => void
   readonly now?: () => number
   readonly log?: (event: string) => void
@@ -84,6 +84,7 @@ interface ParsedJobMetadata {
   readonly commandArg?: string
   readonly quoteId?: string
   readonly attachments?: readonly NormalizedAttachment[]
+  readonly parts?: readonly Record<string, unknown>[]
   readonly directoryRecovery?: unknown
 }
 
@@ -766,6 +767,17 @@ export class TurnRunner {
         progressTicker.unref?.()
       }
 
+      const ownerUid = botConfig.ownerUid ?? this.#ownerUid
+      const toolsAuthorized = account.toolScope === 'admitted'
+        ? true
+        : account.toolScope === 'owner'
+          ? Boolean(ownerUid && job.sender === ownerUid)
+          : job.channel_type === 1
+      const toolsAllowed = account.permission !== 'text-only' && toolsAuthorized
+      const mountedTools = this.#channelApi.buildToolSpecs(route, job.sender)
+      const channelNamesMap = this.#store.navigationNamesMap()
+      const routeName = channelNamesMap.get(`${job.channel_type}:${channelId}`)
+
       const runTurn = async (ref: typeof sessionRef): Promise<string> =>
         this.#dsh.run(
           { session_id: ref.session_id, created: ref.created === 1 },
@@ -809,11 +821,33 @@ export class TurnRunner {
             }
           },
           effectiveConfig.timeoutMs ?? account.timeoutMs,
-          account.permission !== 'text-only',
+          toolsAllowed,
           {
             channelId,
             channelType: job.channel_type,
             senderId: job.sender,
+            taskContext: true,
+            authorCard: true,
+            authorizeTools: () => account.permission !== 'text-only' && toolsAuthorized,
+            ...(account.permission !== 'text-only' && toolsAuthorized
+              ? { approval: { runId: job.message_id, requester: job.sender } }
+              : {}),
+            ...(mountedTools.specs.length > 0
+              ? {
+                  channelTools: {
+                    specs: mountedTools.specs,
+                    guidance: mountedTools.guidance,
+                    execute: async (toolName, args, toolSignal) => {
+                      const opName = mountedTools.opByToolName.get(toolName)
+                      if (!opName) throw new Error('unknown_channel_tool')
+                      return this.#channelApi.dispatch(route, job.sender, opName, args, toolSignal)
+                    },
+                  },
+                }
+              : {}),
+            ...(Array.isArray(meta.parts) && meta.parts.length > 0
+              ? { order: meta.parts as readonly { readonly media?: number; readonly quoted?: boolean; readonly text?: string }[] }
+              : {}),
             channelConfig: {
               ...(effectiveConfig.provider && effectiveConfig.model
                 ? { provider: effectiveConfig.provider, model: effectiveConfig.model, reasoningEffort: effectiveConfig.reasoningEffort }
@@ -956,32 +990,54 @@ export class TurnRunner {
       currentPhase = 'delivering'
       await this.#updateProgressCard(route, progress, reasoningId, account, 'delivering', startMs, liveExtras(), combinedSignal)
 
-      const preparedFiles = account.allowFiles && deliverables.length > 0
-        ? (await Promise.all(
-            deliverables.map(async (relPath) => {
-              try {
-                const file = await readDeliverable(account.cwd, relPath, combinedSignal)
-                const uploaded = await prepareAttachment(mediaCfg, file, combinedSignal)
-                return {
-                  name: file.name,
-                  mime: file.mime,
-                  url: uploaded.url,
-                  size: uploaded.size,
-                  ...(uploaded.width ? { width: uploaded.width } : {}),
-                  ...(uploaded.height ? { height: uploaded.height } : {}),
-                  type: uploaded.type,
-                }
-              } catch {
-                return null
+      const failedDeliverables: string[] = []
+      let preparedFiles: Array<{
+        name: string
+        mime: string
+        url: string
+        size: number
+        width?: number
+        height?: number
+        type: number
+      }> = []
+      if (deliverables.length > 0 && !account.allowFiles) {
+        this.#log('deliverables_blocked_files_disabled')
+      } else if (account.allowFiles && deliverables.length > 0) {
+        const results = await Promise.all(
+          deliverables.map(async (relPath) => {
+            try {
+              const file = await readDeliverable(account.cwd, relPath, combinedSignal)
+              const uploaded = await prepareAttachment(mediaCfg, file, combinedSignal)
+              return {
+                name: file.name,
+                mime: file.mime,
+                url: uploaded.url,
+                size: uploaded.size,
+                ...(uploaded.width ? { width: uploaded.width } : {}),
+                ...(uploaded.height ? { height: uploaded.height } : {}),
+                type: uploaded.type,
               }
-            }),
-          )).filter((f): f is NonNullable<typeof f> => f !== null)
-        : []
+            } catch (err) {
+              const reason = err instanceof Error ? err.message : 'unknown'
+              this.#log(`deliverable_failed:${relPath.split(/[\\/]/).pop() || 'file'}:${reason}`)
+              failedDeliverables.push(relPath.split(/[\\/]/).pop() || relPath)
+              return null
+            }
+          }),
+        )
+        preparedFiles = results.filter((f): f is NonNullable<typeof f> => f !== null)
+      }
 
       const members = job.channel_type === 1
         ? []
         : await this.#api.getGroupMembers(channelId.split('____')[0]!, combinedSignal).catch(() => [])
-      const mentioned = finalMentions(replyText, members)
+      let finalReplyText = replyText
+      if (deliverables.length > 0 && !account.allowFiles) {
+        finalReplyText = `${replyText}\n\n（注：当前账号未启用文件附件收发，请在工作台开启「允许收发文件附件」。）`
+      } else if (failedDeliverables.length > 0 && preparedFiles.length === 0) {
+        finalReplyText = `${replyText}\n\n（注：文件未能成功读取或上传：${failedDeliverables.join('、')}，请检查工作区路径与文件权限。）`
+      }
+      const mentioned = finalMentions(finalReplyText, members)
       const plan = composeRichMediaPlan(mentioned.text, preparedFiles)
 
       this.#store.markJobSending(job.seq)
@@ -1042,6 +1098,7 @@ export class TurnRunner {
       this.#onConversationChanged?.(sessionRef.session_id, {
         channelType: job.channel_type,
         channelId,
+        ...(routeName ? { name: routeName } : {}),
         state: 'sent',
       })
       this.#onMetricsChanged?.()

@@ -431,6 +431,12 @@ export class BotSupervisor implements OctoAppController {
     const store = this.#createRuntimeDb
       ? this.#createRuntimeDb(entry)
       : new RuntimeDb(this.#runtimeDbPath(accountId), entry.account.botUid)
+    try {
+      const restored = store.backfillSentSessions()
+      if (restored > 0) this.#log(`conversations_backfilled:${restored}`)
+    } catch {
+      // Non-fatal; never block bot startup.
+    }
     const api = new OctoClient({
       apiBase,
       token,
@@ -540,6 +546,7 @@ export class BotSupervisor implements OctoAppController {
             accountLabel: (runtimeRef.current?.entry.account ?? entry.account).label,
             type: route.channelType,
             address: route.channelId,
+            ...(route.name ? { name: route.name } : {}),
             state: route.state as ConversationSummary['state'],
             historical: false,
             updatedAt: this.#now(),
@@ -618,6 +625,7 @@ export class BotSupervisor implements OctoAppController {
                 ...(admitted.commandArg ? { commandArg: admitted.commandArg } : {}),
                 ...(admitted.quoteId ? { quoteId: admitted.quoteId } : {}),
                 ...(admitted.attachments ? { attachments: admitted.attachments } : {}),
+                ...(admitted.parts ? { parts: admitted.parts } : {}),
               },
             },
             this.#now(),
@@ -710,12 +718,21 @@ export class BotSupervisor implements OctoAppController {
     }
   }
 
-  nativeSessionRemoved(sessionId: string): void {
+  async nativeSessionRemoved(sessionId: string): Promise<void> {
+    let forgot = false
     for (const rt of this.#runtimes.values()) {
-      if (rt.store.hasSession(sessionId)) {
+      if (!rt.store.hasSession(sessionId)) continue
+      // api-session/removed also fires on ordinary handle.dispose() after every turn.
+      // Only forget the session when persistence explicitly confirms it no longer exists.
+      const exists = typeof rt.dsh.exists === 'function'
+        ? await rt.dsh.exists(sessionId, undefined, { removed: true }).catch(() => undefined)
+        : undefined
+      if (exists === false) {
         rt.store.forgetSession(sessionId)
+        forgot = true
       }
     }
+    if (!forgot) return
     this.#emit({
       type: 'snapshot.stale',
       version: this.#nextVersion(),
@@ -1057,6 +1074,7 @@ export class BotSupervisor implements OctoAppController {
       const rt = this.#runtimes.get(entry.account.id)
       if (!rt) continue
       const namesMap = rt.store.navigationNamesMap()
+      const jobStates = rt.store.latestJobStatesBySession()
       const routes = rt.store.sessionRoutes()
       for (const row of routes.slice(0, 200)) {
         const parsed = parseRouteKey(row.route)
@@ -1065,6 +1083,7 @@ export class BotSupervisor implements OctoAppController {
         const name = namesMap.get(`${channelType}:${address}`)
         const groupId = channelType === 5 && address.includes('____') ? address.split('____')[0] : undefined
         const groupName = groupId ? namesMap.get(`2:${groupId}`) : undefined
+        const latestJob = jobStates.get(row.id)
         conversations.push({
           id: row.id,
           accountId: entry.account.id,
@@ -1074,6 +1093,8 @@ export class BotSupervisor implements OctoAppController {
           ...(name ? { name } : {}),
           ...(groupId ? { groupId } : {}),
           ...(groupName ? { groupName } : {}),
+          ...(latestJob?.state ? { state: latestJob.state } : {}),
+          ...(latestJob?.issue ? { issue: latestJob.issue } : {}),
           historical: false,
           updatedAt: row.updatedAt,
         })

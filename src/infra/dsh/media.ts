@@ -544,16 +544,32 @@ async function verifyOpenFile(handle: FileHandle, root: string, resolved: string
  */
 export async function readDeliverable(
   cwd: string,
-  relativePath: string,
+  filePath: string,
   signal?: AbortSignal,
 ): Promise<DeliverableFile> {
   signal?.throwIfAborted()
   if (typeof cwd !== 'string' || !path.isAbsolute(cwd)) throw failure('invalid_deliverable_workspace')
-  const names = relativeSegments(relativePath)
+  if (typeof filePath !== 'string' || !filePath || Buffer.byteLength(filePath, 'utf8') > 4096) {
+    throw failure('invalid_deliverable_path')
+  }
   let handle: FileHandle | undefined
   try {
     const root = await realpath(cwd)
     assertSafeNames(root.slice(path.parse(root).root.length).split(path.sep))
+    let relativePath = filePath
+    if (path.isAbsolute(filePath)) {
+      let rel = path.relative(root, filePath)
+      if (!rel || rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) {
+        const resolvedCwd = path.resolve(cwd)
+        const relFromCwd = path.relative(resolvedCwd, filePath)
+        if (!relFromCwd || relFromCwd === '..' || relFromCwd.startsWith('..' + path.sep) || path.isAbsolute(relFromCwd)) {
+          throw failure('deliverable_outside_workspace')
+        }
+        rel = relFromCwd
+      }
+      relativePath = rel
+    }
+    const names = relativeSegments(relativePath)
     const { resolved, entry } = await inspectPath(root, names, signal)
     if (entry.size > BigInt(MAX_FILE_BYTES)) throw failure('deliverable_limit')
     signal?.throwIfAborted()

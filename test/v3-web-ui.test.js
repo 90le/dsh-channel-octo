@@ -338,6 +338,8 @@ describe('v3 web bundle & static hygiene', () => {
 
     assert.ok(entrySize < 30 * 1024, `entry.js must be <30 KB, got ${entrySize} bytes`)
     assert.match(entrySrc, /^window\.__ModuleLoader__\.load\(\{id:'dsh-channel-octo'/)
+    assert.ok(entrySrc.includes('__dshNativeTabs'), 'entry.js must expose cooperative __dshNativeTabs')
+    assert.ok(entrySrc.includes('data-octo-sidebar-tab'), 'entry.js must include OctoSidebarTab')
     assert.match(entrySrc, /require\(["']react["']\)/)
     assert.equal(entrySrc.includes('react.production.min'), false)
     assert.equal(entrySrc.includes('MutationObserver'), false)

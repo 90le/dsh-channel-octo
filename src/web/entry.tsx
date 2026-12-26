@@ -7,6 +7,7 @@
  */
 import { useEffect, useState, useSyncExternalStore, type ComponentType } from 'react'
 import type { DshClientContext, OverviewResponse } from '../contracts/index.ts'
+import { mountNativeOctoSidebarTab, SIDEBAR_TAB_CSS } from './components/OctoSidebarTab.tsx'
 import { StudioStore, selectKpiTotals, type StoreTransport } from './store/sse-store.ts'
 
 export const inject = ['slots', 'sessions', 'workspaces', 'uiWorkspace', 'locale'] as const
@@ -384,9 +385,23 @@ export function apply(ctx: ContextWithEffect): void {
   }, SessionCopyMenuItem))
 
   const start = () => {
-    ensureStyleTag(STYLE_ID, ENTRY_CSS)
+    ensureStyleTag(STYLE_ID, ENTRY_CSS + SIDEBAR_TAB_CSS)
     const disconnect = store.connect(transport)
+    const unmountSidebarTab = typeof window !== 'undefined'
+      ? mountNativeOctoSidebarTab({
+          ctx,
+          store,
+          getLang,
+          subscribeLang,
+          onOpenSession: openSession,
+          onOpenStudio: () => {
+            const layout = ctx.get?.('layout') as HostLayoutService | undefined
+            layout?.selectPanel?.(PANEL_ID)
+          },
+        })
+      : () => {}
     return () => {
+      unmountSidebarTab()
       disconnect()
       if (typeof document !== 'undefined') {
         document.getElementById(STYLE_ID)?.remove()

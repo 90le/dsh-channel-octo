@@ -81,7 +81,7 @@ export function apply(ctx: DshRuntimeServices, settings: PluginSettings = {}): v
   // The host also emits this on ordinary disposal; BotSupervisor verifies session ownership.
   ctx.on('api-session/removed', (sessionId) => {
     if (typeof sessionId === 'string') {
-      supervisor.nativeSessionRemoved(sessionId)
+      void supervisor.nativeSessionRemoved(sessionId).catch(() => {})
     }
   })
 

@@ -150,6 +150,60 @@ export class ChannelApi {
       .map((op) => op.name)
   }
 
+  buildToolSpecs(
+    route: OpRoute,
+    sender: string,
+  ): {
+    readonly specs: ReadonlyArray<{
+      readonly name: string
+      readonly description: string
+      readonly parameters: Record<string, unknown>
+    }>
+    readonly opByToolName: ReadonlyMap<string, string>
+    readonly guidance: string
+  } {
+    const ownerUid = this.#getOwnerUid()
+    const isDm = route.channel_type === 1
+    const isGroupOrThread = route.channel_type === 2 || route.channel_type === 5
+    const opByToolName = new Map<string, string>()
+    const specs: Array<{ name: string; description: string; parameters: Record<string, unknown> }> = []
+
+    for (const op of this.#registry.list()) {
+      if (op.available === false) continue
+      if (!op.botKinds.includes(this.#config.botKind)) continue
+      if (op.requiresFiles && !this.#config.allowFiles) continue
+      if (op.privateOnly && !isDm) continue
+      if (op.scope === 'dm' && !isDm) continue
+      if (op.scope === 'owner_dm' && (!isDm || !ownerUid || sender !== ownerUid)) continue
+      if (op.ownerOnly && (!ownerUid || sender !== ownerUid)) continue
+      if ((op.scope === 'group' || op.scope === 'group_or_thread') && !isGroupOrThread) continue
+
+      const normalized = op.name.replace(/\./g, '_')
+      const toolName = normalized.startsWith('octo_') ? normalized : `octo_${normalized}`
+      if (toolName.length > 64 || opByToolName.has(toolName)) continue
+      opByToolName.set(toolName, op.name)
+      specs.push({
+        name: toolName,
+        description: op.description,
+        parameters: {
+          type: 'object',
+          properties: {},
+          additionalProperties: true,
+        },
+      })
+    }
+
+    const guidance = specs.length > 0
+      ? [
+          '当前对话已挂载原生 Octo 频道工具（以 `octo_` 开头）。',
+          '当用户要求查询群/成员/子区/历史消息、修改群规则、发送展示卡片或转写语音时，优先调用对应的 `octo_*` 工具；',
+          '所有参数按 JSON 对象传入，结果以工具返回为准。',
+        ].join('')
+      : ''
+
+    return { specs, opByToolName, guidance }
+  }
+
   async appMessage(
     route: OpRoute,
     sender: string,

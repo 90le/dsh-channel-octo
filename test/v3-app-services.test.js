@@ -1470,4 +1470,134 @@ describe('v3 app services integration', () => {
 
     registryDb.close()
   })
+
+  it('nativeSessionRemoved keeps persisted sessions and backfillSentSessions restores overview conversations with state', async () => {
+    const dataDir = makeTempDir()
+    const vault = makeMemoryVault()
+    const { fetchImpl } = makeFakeFetch()
+    const ctx = makeMockCtx(dataDir, { services: { credentials: vault } })
+
+    let existsResult = true
+    const supervisor = new BotSupervisor({
+      dataDir,
+      ctx,
+      credentials: vault,
+      fetchImpl,
+      disableRealtime: true,
+      createDshHost: () => ({
+        exists: async () => existsResult,
+        run: async (_s, _t, onCreated) => { await onCreated(); return 'ok' },
+        compactSession: async () => ({ ok: true }),
+      }),
+    })
+
+    const { account } = await supervisor.createAccount({
+      revision: supervisor.registry.getServerConfig().revision,
+      account: { label: 'Persist Bot', token: 'bf_persist_conv_1234', cwd: dataDir },
+    })
+    await supervisor.start()
+
+    const store = supervisor.getRuntime(account.id).store
+    const j1 = store.addJob('m_p1', { messageId: 'm_p1', sender: 'owner_1', text: 'hi', channelType: 1, channelId: 'owner_1', ambient: false }, 1000)
+    store.markJobRunning(j1.seq, 'session-backfill-1')
+    store.markJobSent(j1.seq, 'rec_1')
+
+    // Backfill restores the forgotten sent session cleanly with real state!
+    assert.equal(store.backfillSentSessions(), 1)
+    assert.equal(store.hasSession('session-backfill-1'), true)
+
+    const ov = supervisor.overview()
+    const conv = ov.conversations.find((c) => c.id === 'session-backfill-1')
+    assert.ok(conv)
+    assert.equal(conv.state, 'sent')
+
+    // exists === true -> MUST NOT forget session on api-session/removed!
+    await supervisor.nativeSessionRemoved('session-backfill-1')
+    assert.equal(store.hasSession('session-backfill-1'), true)
+
+    // exists === undefined -> MUST NOT forget session!
+    existsResult = undefined
+    await supervisor.nativeSessionRemoved('session-backfill-1')
+    assert.equal(store.hasSession('session-backfill-1'), true)
+
+    // exists === false -> forgets session!
+    existsResult = false
+    await supervisor.nativeSessionRemoved('session-backfill-1')
+    assert.equal(store.hasSession('session-backfill-1'), false)
+
+    await supervisor.stop()
+  })
+
+  it('TurnRunner wires taskContext, authorCard, channelTools, and respects toolScope', async () => {
+    const dir = makeTempDir()
+    const reg = new RegistryDb(join(dir, 'registry.sqlite'))
+    const vault = makeMemoryVault()
+    const { fetchImpl } = makeFakeFetch()
+    const ctx = makeMockCtx(dir, { services: { credentials: vault } })
+    const registry = new AccountRegistryService({ registry: reg, ctx, credentials: vault, fetchImpl, defaultCwd: dir })
+    const entry = await registry.createAccount({
+      revision: registry.accountRevision(),
+      account: { label: 'Tools Bot', token: 'bf_tools_wire_1234', cwd: dir, permission: 'workspace-write', toolScope: 'owner' },
+    })
+
+    const store = new RuntimeDb(join(dir, 'runtime.sqlite'), entry.account.botUid)
+    const api = new OctoClient({ apiBase: 'https://im.deepminer.com.cn/api', token: 'bf_tools_wire_1234', fetchImpl })
+    const channelApi = new ChannelApi({
+      request: (p, b, s, o) => api.requestRaw(p, b, s, o),
+      config: { botUid: entry.account.botUid, spaceId: entry.account.spaceId, botKind: 'user', ownerUid: 'owner_1' },
+    })
+    const telemetry = new AccountTelemetry()
+
+    const captured = []
+    const runner = new TurnRunner({
+      accountId: entry.account.id,
+      getAccount: () => entry.account,
+      getBotConfig: () => ({
+        botUid: entry.account.botUid,
+        spaceId: entry.account.spaceId,
+        botKind: 'user',
+        ownerUid: 'owner_1',
+        transport: 'websocket',
+        senderPolicy: 'octo',
+        channelPolicy: 'joined',
+        mentionPolicy: 'octo',
+        allowFiles: true,
+        dmCommands: 'safe',
+        groupCommands: 'safe',
+        allowed: new Set(),
+        groups: new Set(),
+        threads: new Set(),
+      }),
+      getApiBase: () => 'https://im.deepminer.com.cn/api',
+      getToken: () => 'bf_tools_wire_1234',
+      store,
+      api,
+      channelApi,
+      dsh: {
+        run: async (_s, _t, onCreated, _sig, _r, _st, _to, toolsAllowed, extras) => {
+          captured.push({ toolsAllowed, taskContext: extras.taskContext, authorCard: extras.authorCard, hasChannelTools: Boolean(extras.channelTools?.specs?.length), hasApproval: Boolean(extras.approval) })
+          await onCreated()
+          return 'ok'
+        },
+        compactSession: async () => ({ ok: true }),
+      },
+      telemetry,
+    })
+
+    const jOwner = store.addJob('m_t1', { messageId: 'm_t1', sender: 'owner_1', text: 'do work', channelType: 1, channelId: 'owner_1', ambient: false }, 1000)
+    await runner.execute(store.getJob(jOwner.seq), new AbortController().signal)
+    const jOther = store.addJob('m_t2', { messageId: 'm_t2', sender: 'other_2', text: 'do work', channelType: 1, channelId: 'other_2', ambient: false }, 1001)
+    await runner.execute(store.getJob(jOther.seq), new AbortController().signal)
+
+    assert.equal(captured[0].toolsAllowed, true)
+    assert.equal(captured[0].taskContext, true)
+    assert.equal(captured[0].authorCard, true)
+    assert.equal(captured[0].hasChannelTools, true)
+    assert.equal(captured[0].hasApproval, true)
+    assert.equal(captured[1].toolsAllowed, false)
+    assert.equal(captured[1].hasApproval, false)
+
+    store.close()
+    reg.close()
+  })
 })
