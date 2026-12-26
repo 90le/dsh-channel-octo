@@ -147,13 +147,19 @@ export function parseSafeCommand(
 
   if (visible !== text) return { kind: 'blocked' }
   const match = /^\/([A-Za-z]+)(?:[ \t]+(\S+))?$/u.exec(body)
-  if (!match || !match[1]) return { kind: 'blocked' }
+  if (!match || !match[1]) {
+    const maybeCmd = /^\/([A-Za-z]+)/u.exec(body)?.[1]?.toLowerCase()
+    if (maybeCmd && RESERVED_PATH_PREFIXES.has(maybeCmd)) return { kind: 'blocked' }
+    return { kind: 'text' }
+  }
 
   const command = match[1].toLowerCase()
   const arg = match[2]
+  if (!SAFE_COMMAND_SET.has(command)) {
+    return RESERVED_PATH_PREFIXES.has(command) ? { kind: 'blocked' } : { kind: 'text' }
+  }
   if (
-    !SAFE_COMMAND_SET.has(command)
-    || count > 1
+    count > 1
     || (arg !== undefined && (!ARG_COMMANDS.has(command) || !isValidModelArg(arg)))
     || route.routeAllowed !== true
     || route.actorApproved !== true

@@ -289,6 +289,8 @@ test('policy: overrides privilege clamp, 8 safe slash commands, clean /new, cont
   assert.deepEqual(parseSafeCommand('/model openai/gpt-4o', dmControls, dmRoute), { kind: 'command', command: 'model', arg: 'openai/gpt-4o' })
   assert.deepEqual(parseSafeCommand('/usr/local/bin/node', dmControls, dmRoute), { kind: 'text' })
   assert.deepEqual(parseSafeCommand('/home/user/project/file.ts', dmControls, dmRoute), { kind: 'text' })
+  assert.deepEqual(parseSafeCommand('/123', dmControls, dmRoute), { kind: 'text' })
+  assert.deepEqual(parseSafeCommand('/foo', dmControls, dmRoute), { kind: 'text' })
   assert.deepEqual(parseSafeCommand('/webhook list', dmControls, dmRoute), { kind: 'blocked' })
   assert.deepEqual(parseSafeCommand('/help', dmControls, { ...dmRoute, hasAttachments: true }), { kind: 'blocked' })
 
@@ -301,6 +303,8 @@ test('policy: overrides privilege clamp, 8 safe slash commands, clean /new, cont
     mention: { uids: ['bot_1'] },
   }
   assert.deepEqual(parseSafeCommand('@[bot_1:MyBot] /status', dmControls, groupRoute), { kind: 'command', command: 'status' })
+  assert.deepEqual(parseSafeCommand('@[bot_1:MyBot] /123', dmControls, groupRoute), { kind: 'text' })
+  assert.deepEqual(parseSafeCommand('@[bot_1:MyBot] /foo', dmControls, groupRoute), { kind: 'text' })
   assert.deepEqual(parseSafeCommand('@[other:Other] /status', dmControls, groupRoute), { kind: 'blocked' })
 
   // Context budget priority & deep freeze.

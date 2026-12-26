@@ -1689,6 +1689,8 @@ export function admit(event: unknown, config: OctoBotConfig): AdmittedMessage | 
       hasAttachments: Boolean(attachment || attachments?.length || parts?.some((p) => p.media !== undefined)),
       actorApproved: sender === config.ownerUid || config.allowed.has(sender as string),
       isBotOwner: sender === config.ownerUid,
+      botUid: config.botUid,
+      mention,
     })
     : { kind: 'text' as const }
   if (command.kind === 'blocked' || (command.kind === 'command' && payload['type'] !== 1)) {

@@ -202,6 +202,25 @@ const REQUIRES_APPROVED_ACTOR: ReadonlySet<SlashCommand> = new Set(['stop', 'new
  * Safe slash command parser for inbound Octo messages.
  * Multi-segment POSIX paths (e.g. `/usr/bin/node`) pass through as ordinary text.
  */
+const MENTION_PREFIX_RE = /^(?:@\[[^\]\r\n]+\]|[@＠]\S+)[ \t]+/u
+const STRUCTURED_MENTION_PREFIX_RE = /^[@＠]\[([\w.-]+):[^\]\r\n]+\]$/u
+
+function targetsOnlyBot(
+  botUid: string | undefined,
+  mention: {
+    readonly uids?: readonly string[]
+    readonly all?: unknown
+    readonly ais?: unknown
+    readonly humans?: unknown
+  } | null | undefined,
+): boolean {
+  if (typeof botUid !== 'string' || !botUid || !mention || !Array.isArray(mention.uids)) return false
+  if (mention.uids.length !== 1 || mention.uids[0] !== botUid) return false
+  return [mention.all, mention.ais, mention.humans].every(
+    (value) => value === undefined || value === null || value === false || value === 0,
+  )
+}
+
 export function parseSafeSlashCommand(
   rawText: string,
   config: {
@@ -214,20 +233,83 @@ export function parseSafeSlashCommand(
     readonly hasAttachments: boolean
     readonly actorApproved: boolean
     readonly isBotOwner?: boolean
+    readonly botUid?: string
+    readonly mention?: {
+      readonly uids?: readonly string[]
+      readonly all?: unknown
+      readonly ais?: unknown
+      readonly humans?: unknown
+      readonly entities?: readonly { readonly uid?: unknown; readonly offset?: unknown; readonly length?: unknown }[]
+    } | null
   },
 ): SafeCommandResult {
   if (!options.routeAllowed) return { kind: 'text' }
-  const trimmed = rawText.trim()
+  const isGroup = options.channelType === 2 || options.channelType === 5
+  const rawTrimmed = rawText.trimStart()
+  let trimmed = rawTrimmed.trim()
+  let strippedMentionPrefix = false
+
+  if (isGroup) {
+    // 1. Prefer exact mention entity at offset 0 (handles bot display names with spaces).
+    const entities = options.mention?.entities
+    const leadingEntity = Array.isArray(entities)
+      ? entities.find((e) => (
+          e
+          && e.offset === 0
+          && typeof e.length === 'number'
+          && e.length > 0
+          && e.length <= rawTrimmed.length
+          && e.uid === options.botUid
+        ))
+      : undefined
+    if (leadingEntity && typeof leadingEntity.length === 'number') {
+      const after = rawTrimmed.slice(leadingEntity.length)
+      if (/^[ \t]+/u.test(after)) {
+        trimmed = after.trim()
+        strippedMentionPrefix = true
+      }
+    } else {
+      const prefixMatch = MENTION_PREFIX_RE.exec(trimmed)
+      if (prefixMatch) {
+        const prefixToken = prefixMatch[0].trimEnd()
+        const structured = STRUCTURED_MENTION_PREFIX_RE.exec(prefixToken)
+        if (structured && options.botUid && structured[1] !== options.botUid) {
+          return { kind: 'text' }
+        }
+        trimmed = trimmed.slice(prefixMatch[0].length).trim()
+        strippedMentionPrefix = true
+      }
+    }
+  }
+
   if (!trimmed.startsWith('/')) return { kind: 'text' }
   // Multi-segment POSIX path like /foo/bar passes through as ordinary text.
   const firstTokenEnd = trimmed.search(/\s/)
   const firstToken = firstTokenEnd === -1 ? trimmed : trimmed.slice(0, firstTokenEnd)
   if (firstToken.slice(1).includes('/')) return { kind: 'text' }
   // Strip optional @bot mention suffix like /status@my_bot.
-  const match = /^\/([a-z][a-z0-9_-]{0,31})(?:@[A-Za-z0-9_.:@-]{1,128})?$/i.exec(firstToken)
+  const match = /^\/([a-z][a-z0-9_-]{0,31})(?:@([A-Za-z0-9_.:@-]{1,128}))?$/i.exec(firstToken)
   if (!match || !match[1]) return { kind: 'text' }
   const candidate = match[1].toLowerCase() as SlashCommand
   if (!SAFE_COMMANDS.has(candidate)) return { kind: 'text' }
+
+  const suffixTarget = match[2]
+  if (isGroup) {
+    const targetedBySuffix = Boolean(suffixTarget && options.botUid && suffixTarget === options.botUid)
+    if (suffixTarget && options.botUid && suffixTarget !== options.botUid) {
+      return { kind: 'text' }
+    }
+    const targetedByMention = strippedMentionPrefix && targetsOnlyBot(options.botUid, options.mention)
+    if (!targetedByMention && !targetedBySuffix) {
+      // Bare `/new` or multi-mention commands in groups are left alone as ordinary text.
+      return { kind: 'text' }
+    }
+    // Reject additional leading mentions like `@Bot @Other /new`.
+    if (strippedMentionPrefix && MENTION_PREFIX_RE.test(trimmed)) {
+      return { kind: 'text' }
+    }
+  }
+
   if (options.hasAttachments) return { kind: 'blocked' }
   const policy = options.channelType === 1
     ? (config.dmCommands ?? 'safe')

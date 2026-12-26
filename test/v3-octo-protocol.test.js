@@ -356,6 +356,137 @@ test('OctoClient: listJoinedChannels skips App Bots cleanly and admit parses saf
   }, cfg)
   assert.equal(posix?.command, undefined)
   assert.equal(posix?.text, '/usr/local/bin/node')
+
+  // Unrelated slash tokens (/123, /foo) pass through as ordinary text in DM and group.
+  const dmNum = admit({
+    message: {
+      message_id: '102',
+      message_seq: 3,
+      from_uid: 'owner_1',
+      channel_type: 1,
+      channel_id: 'owner_1',
+      payload: { type: 1, content: '/123' },
+    },
+  }, cfg)
+  assert.equal(dmNum?.command, undefined)
+  assert.equal(dmNum?.text, '/123')
+
+  // Group @Bot /new and @[uid:name] /status execute safe commands.
+  const groupId = '11111111111111111111111111111111'
+  const grpCfg = { ...cfg, groups: new Set([groupId]), groupCommands: 'safe', mentionPolicy: 'octo' }
+  const grpNew = admit({
+    message: {
+      message_id: '103',
+      message_seq: 4,
+      from_uid: 'owner_1',
+      channel_type: 2,
+      channel_id: groupId,
+      payload: {
+        type: 1,
+        content: '@小丘-debian /new',
+        mention: { uids: [cfg.botUid], entities: [{ uid: cfg.botUid, offset: 0, length: 10 }] },
+      },
+    },
+  }, grpCfg)
+  assert.equal(grpNew?.command, 'new')
+
+  const grpStructured = admit({
+    message: {
+      message_id: '104',
+      message_seq: 5,
+      from_uid: 'owner_1',
+      channel_type: 2,
+      channel_id: groupId,
+      payload: {
+        type: 1,
+        content: `@[${cfg.botUid}:小丘-debian] /status`,
+        mention: { uids: [cfg.botUid] },
+      },
+    },
+  }, grpCfg)
+  assert.equal(grpStructured?.command, 'status')
+
+  const grpModel = admit({
+    message: {
+      message_id: '105',
+      message_seq: 6,
+      from_uid: 'owner_1',
+      channel_type: 2,
+      channel_id: groupId,
+      payload: {
+        type: 1,
+        content: '@小丘-debian /model deepseek/deepseek-chat',
+        mention: { uids: [cfg.botUid] },
+      },
+    },
+  }, grpCfg)
+  assert.equal(grpModel?.command, 'model')
+  assert.equal(grpModel?.commandArg, 'deepseek/deepseek-chat')
+
+  // Group @Bot /123 and @Bot /foo are NOT blocked and pass through as ordinary text.
+  const grpNum = admit({
+    message: {
+      message_id: '106',
+      message_seq: 7,
+      from_uid: 'owner_1',
+      channel_type: 2,
+      channel_id: groupId,
+      payload: {
+        type: 1,
+        content: '@小丘-debian /123',
+        mention: { uids: [cfg.botUid] },
+      },
+    },
+  }, grpCfg)
+  assert.equal(grpNum?.command, undefined)
+  assert.equal(grpNum?.text, '@小丘-debian /123')
+
+  const grpUnknown = admit({
+    message: {
+      message_id: '107',
+      message_seq: 8,
+      from_uid: 'owner_1',
+      channel_type: 2,
+      channel_id: groupId,
+      payload: {
+        type: 1,
+        content: '@小丘-debian /foo',
+        mention: { uids: [cfg.botUid] },
+      },
+    },
+  }, grpCfg)
+  assert.equal(grpUnknown?.command, undefined)
+  assert.equal(grpUnknown?.text, '@小丘-debian /foo')
+
+  // Bare /new in group (no @Bot) must NOT hijack as a command.
+  const grpBare = admit({
+    message: {
+      message_id: '108',
+      message_seq: 9,
+      from_uid: 'owner_1',
+      channel_type: 2,
+      channel_id: groupId,
+      payload: { type: 1, content: '/new' },
+    },
+  }, grpCfg)
+  assert.equal(grpBare?.command, undefined)
+
+  // @OtherBot /new must NOT be admitted/hijacked.
+  const grpOther = admit({
+    message: {
+      message_id: '109',
+      message_seq: 10,
+      from_uid: 'owner_1',
+      channel_type: 2,
+      channel_id: groupId,
+      payload: {
+        type: 1,
+        content: '@OtherBot /new',
+        mention: { uids: ['other_bot'] },
+      },
+    },
+  }, grpCfg)
+  assert.equal(grpOther, undefined)
 })
 
 test('media, content, and quote: origin allowlist, quote separation, and history resolution', async () => {
