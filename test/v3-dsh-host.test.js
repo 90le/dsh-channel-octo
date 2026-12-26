@@ -801,4 +801,44 @@ describe('ApprovalAdapter & QuestionBridge (no deferred forms)', () => {
     assert.equal(resumed, 1)
     assert.equal(createdCalled, 1)
   })
+
+  it('extracts safe redacted tool targets, durations, and step_start events without leaking secrets', async () => {
+    const { createProgressEvents } = await import('../src/infra/dsh/turn-context.ts')
+    let now = 1000
+    const extractor = createProgressEvents(() => now)
+
+    const stepItem = extractor.extract({ type: 'step/start', data: { step: 2 } })
+    assert.deepEqual(stepItem, { kind: 'step_start', callId: 'step:2', toolName: 'step', step: 2 })
+
+    const startItem = extractor.extract({
+      type: 'tool/call',
+      data: {
+        callId: 'c_1',
+        name: 'read_file',
+        arguments: JSON.stringify({ path: '/srv/app/src/turn-runner.ts', token: 'bf_secret_123456' }),
+      },
+    })
+    assert.equal(startItem.kind, 'tool_start')
+    assert.equal(startItem.target, 'turn-runner.ts')
+
+    const secretCmd = extractor.extract({
+      type: 'tool/call',
+      data: {
+        callId: 'c_2',
+        name: 'exec_command',
+        arguments: JSON.stringify({ command: 'curl -H "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.abcdef" https://example.com' }),
+      },
+    })
+    assert.equal(secretCmd.target.includes('eyJhbGci'), false)
+
+    now = 1450
+    const endItem = extractor.extract({
+      type: 'tool/result',
+      data: { message: { toolCallId: 'c_1', isError: false } },
+    })
+    assert.equal(endItem.kind, 'tool_end')
+    assert.equal(endItem.durationMs, 450)
+    assert.equal(endItem.target, 'turn-runner.ts')
+    assert.equal(endItem.status, 'completed')
+  })
 })

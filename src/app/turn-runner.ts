@@ -13,6 +13,7 @@ import type {
   AccountRecord,
   ChannelType,
   OctoCardHealth,
+  ProgressDetail,
   SlashCommand,
 } from '../contracts/index.ts'
 import {
@@ -31,6 +32,8 @@ import {
   resolveChannelConfig,
   textSegments,
   validateChannelOverride,
+  type ProgressPhase,
+  type ProgressTimelineEntry,
   type WafErrorLike,
 } from '../core/index.ts'
 import type { ChannelApi } from '../infra/channel-api/index.ts'
@@ -450,14 +453,15 @@ export class TurnRunner {
     route: { channel_id: string; channel_type: ChannelType },
     reasoningId: string,
     account: AccountRecord,
+    detailLevel: ProgressDetail,
     signal: AbortSignal,
-  ): Promise<{ messageId?: string; seq: number; deduper: ProgressFrameDeduper }> {
+  ): Promise<{ messageId?: string; seq: number; deduper: ProgressFrameDeduper; lastEditMs: number }> {
     const deduper = new ProgressFrameDeduper()
-    if (account.progress === 'off') return { seq: 0, deduper }
+    if (account.progress === 'off') return { seq: 0, deduper, lastEditMs: 0 }
 
     if (account.progress === 'typing' || !this.wafState.canSendCard()) {
       await this.#api.typing(route, signal).catch(() => {})
-      return { seq: 0, deduper }
+      return { seq: 0, deduper, lastEditMs: 0 }
     }
 
     const mode = this.wafState.profile === 'compact' ? 'compact' : 'display'
@@ -466,33 +470,45 @@ export class TurnRunner {
       reasoningId,
       phase: 'running',
       seconds: 0,
+      detailLevel,
       expansion: account.progressExpansion,
     })
     deduper.evaluate(frame)
     try {
       const messageId = await this.#api.progressCard(route, frame as unknown as Record<string, unknown>, signal)
       this.#onCardOpened?.(messageId)
-      return { messageId, seq: 1, deduper }
+      return { messageId, seq: 1, deduper, lastEditMs: this.#now() }
     } catch (error) {
       const decision = this.recordCardError(error)
       if (decision.reason === 'official_business_403') {
         this.#log('progress_card_official_403_fail_closed')
       }
       await this.#api.typing(route, signal).catch(() => {})
-      return { seq: 0, deduper }
+      return { seq: 0, deduper, lastEditMs: 0 }
     }
   }
 
   async #updateProgressCard(
     route: { channel_id: string; channel_type: ChannelType },
-    progress: { messageId?: string; seq: number; deduper: ProgressFrameDeduper },
+    progress: { messageId?: string; seq: number; deduper: ProgressFrameDeduper; lastEditMs: number },
     reasoningId: string,
     account: AccountRecord,
-    phase: 'running' | 'responding' | 'delivering' | 'completed' | 'stopped' | 'error',
+    phase: ProgressPhase | 'completed' | 'stopped' | 'error',
     startMs: number,
     extras: {
+      readonly detailLevel?: ProgressDetail
+      readonly expansion?: AccountRecord['progressExpansion']
+      readonly step?: number
+      readonly thinkingSeconds?: number
+      readonly thinkingChars?: number
+      readonly outputChars?: number
+      readonly ttftMs?: number
       readonly activeTools?: number
       readonly activeToolLabel?: string
+      readonly activeToolTarget?: string
+      readonly toolTimeline?: readonly ProgressTimelineEntry[]
+      readonly deliverableNames?: readonly string[]
+      readonly backgroundNote?: string
       readonly calls?: number
       readonly files?: number
       readonly waiting?: boolean
@@ -501,40 +517,47 @@ export class TurnRunner {
     },
     signal: AbortSignal,
   ): Promise<void> {
+    const isTerminal = phase === 'completed' || phase === 'stopped' || phase === 'error'
     if (!progress.messageId) {
-      if (account.progress !== 'off' && phase !== 'completed' && phase !== 'stopped' && phase !== 'error') {
+      if (account.progress !== 'off' && !isTerminal) {
         await this.#api.typing(route, signal).catch(() => {})
       }
       return
     }
     if (!this.wafState.canSendCard()) return
 
+    const nowMs = this.#now()
+    if (!isTerminal && progress.lastEditMs > 0 && nowMs - progress.lastEditMs < 1200) {
+      return
+    }
+
     const mode = this.wafState.profile === 'compact' ? 'compact' : 'display'
     const frame = renderProgressFrame({
       mode,
       reasoningId,
       phase,
-      seconds: Math.max(0, Math.floor((this.#now() - startMs) / 1000)),
-      expansion: account.progressExpansion,
+      seconds: Math.max(0, Math.floor((nowMs - startMs) / 1000)),
+      expansion: extras.expansion ?? account.progressExpansion,
       ...extras,
     })
     const evalResult = progress.deduper.evaluate(frame)
     if (!evalResult.changed) return
 
     progress.seq += 1
+    progress.lastEditMs = nowMs
     try {
       await this.#api.editProgress(
         route,
         progress.messageId,
         frame as unknown as Record<string, unknown>,
         progress.seq,
-        phase !== 'completed' && phase !== 'stopped' && phase !== 'error',
+        !isTerminal,
         signal,
       )
     } catch (error) {
       this.recordCardError(error)
     }
-    if (phase === 'completed' || phase === 'stopped' || phase === 'error') {
+    if (isTerminal) {
       this.#onCardClosed?.(progress.messageId)
     }
   }
@@ -555,10 +578,57 @@ export class TurnRunner {
     const unregister = this.#registerController(routeId, controller)
     const turnHandle = this.#telemetry.beginTurn(startMs)
     const reasoningId = randomUUID()
-    let progress: { messageId?: string; seq: number; deduper: ProgressFrameDeduper } = {
+    let progress: { messageId?: string; seq: number; deduper: ProgressFrameDeduper; lastEditMs: number } = {
       seq: 0,
       deduper: new ProgressFrameDeduper(),
+      lastEditMs: 0,
     }
+    let progressTicker: ReturnType<typeof setInterval> | undefined
+    const stopProgressTicker = (): void => {
+      if (progressTicker !== undefined) {
+        clearInterval(progressTicker)
+        progressTicker = undefined
+      }
+    }
+    let progressDetail: ProgressDetail = account.progressDetail ?? 'detailed'
+    let progressExpansion = account.progressExpansion
+    const deliverables: string[] = []
+    let deliverableNames: string[] = []
+    let toolCalls = 0
+    let activeTools = 0
+    let activeToolLabel = ''
+    let activeToolTarget: string | undefined
+    let currentPhase: ProgressPhase = 'running'
+    let currentStep = 0
+    let thinkingStartMs: number | undefined
+    let thinkingChars = 0
+    let outputChars = 0
+    let ttftMs: number | undefined
+    let waitingQuestion = false
+    let waitingApproval = false
+    let backgroundNote: string | undefined
+    const toolMap = new Map<string, ProgressTimelineEntry>()
+    const toolOrder: string[] = []
+    const getTimeline = (): ProgressTimelineEntry[] =>
+      toolOrder.map((id) => toolMap.get(id)).filter((item): item is ProgressTimelineEntry => item !== undefined)
+    const liveExtras = () => ({
+      detailLevel: progressDetail,
+      expansion: progressExpansion,
+      step: currentStep > 0 ? currentStep : undefined,
+      thinkingSeconds: thinkingStartMs !== undefined ? Math.max(0, Math.floor((this.#now() - thinkingStartMs) / 1000)) : undefined,
+      thinkingChars: thinkingChars > 0 ? thinkingChars : undefined,
+      outputChars: outputChars > 0 ? outputChars : undefined,
+      ttftMs,
+      activeTools,
+      activeToolLabel: activeTools > 0 ? activeToolLabel : undefined,
+      activeToolTarget: activeTools > 0 ? activeToolTarget : undefined,
+      toolTimeline: getTimeline(),
+      deliverableNames: deliverableNames.length > 0 ? deliverableNames : undefined,
+      backgroundNote,
+      calls: toolCalls,
+      waiting: waitingQuestion,
+      approval: waitingApproval,
+    })
 
     const markReview = (issue: string): void => {
       this.#store.reviewJob(job.seq, issue)
@@ -608,6 +678,8 @@ export class TurnRunner {
         channelId,
         storedOverride ? { [channelId]: storedOverride } : undefined,
       )
+      progressDetail = effectiveConfig.progressDetail ?? account.progressDetail ?? 'detailed'
+      progressExpansion = effectiveConfig.progressExpansion ?? account.progressExpansion
 
       // 4. Parallel Promise.all fetch of rules + channelContext + attachments + readReceipt.
       const mediaCfg = {
@@ -681,14 +753,18 @@ export class TurnRunner {
       turnFsm.send('claim')
 
       // 7. Open progress card (label: '正在处理').
-      progress = await this.#openProgressCard(route, reasoningId, account, combinedSignal)
+      progress = await this.#openProgressCard(route, reasoningId, account, progressDetail, combinedSignal)
 
-      // 8. Run DSH turn with streaming stage updates.
-      const deliverables: string[] = []
-      let toolCalls = 0
-      let activeTools = 0
-      let activeToolLabel = ''
+      // 8. Run DSH turn with streaming stage updates & live progress heartbeat.
       let markedTtft = false
+      const pushLiveProgress = (): void => {
+        if (!progress.messageId || combinedSignal.aborted) return
+        void this.#updateProgressCard(route, progress, reasoningId, account, currentPhase, startMs, liveExtras(), combinedSignal)
+      }
+      if (progress.messageId && progressDetail !== 'minimal') {
+        progressTicker = setInterval(pushLiveProgress, 2500)
+        progressTicker.unref?.()
+      }
 
       const runTurn = async (ref: typeof sessionRef): Promise<string> =>
         this.#dsh.run(
@@ -702,20 +778,34 @@ export class TurnRunner {
           (stage) => {
             if (!markedTtft && (stage === 'running' || stage === 'responding')) {
               markedTtft = true
+              ttftMs = Math.max(1, this.#now() - startMs)
               turnHandle.markTtft(this.#now())
             }
             if (stage === 'question') {
+              waitingQuestion = true
+              waitingApproval = false
               this.#telemetry.recordQuestionWait(this.#now())
-              void this.#updateProgressCard(route, progress, reasoningId, account, 'running', startMs, {
-                waiting: true,
-                calls: toolCalls,
-              }, combinedSignal)
+              pushLiveProgress()
             } else if (stage === 'approval') {
+              waitingApproval = true
+              waitingQuestion = false
               this.#telemetry.recordApprovalWait(this.#now())
-              void this.#updateProgressCard(route, progress, reasoningId, account, 'running', startMs, {
-                approval: true,
-                calls: toolCalls,
-              }, combinedSignal)
+              pushLiveProgress()
+            } else if (stage === 'background') {
+              currentPhase = 'background'
+              backgroundNote = '等待后台协同任务完成'
+              pushLiveProgress()
+            } else if (stage === 'responding') {
+              waitingQuestion = false
+              waitingApproval = false
+              backgroundNote = undefined
+              currentPhase = 'responding'
+              pushLiveProgress()
+            } else if (stage === 'running') {
+              waitingQuestion = false
+              waitingApproval = false
+              if (currentPhase !== 'responding') currentPhase = 'running'
+              pushLiveProgress()
             }
           },
           effectiveConfig.timeoutMs ?? account.timeoutMs,
@@ -743,20 +833,49 @@ export class TurnRunner {
             },
             onDeliverables: (paths) => {
               deliverables.push(...paths)
+              deliverableNames = deliverables.map((p) => p.split(/[\\/]/).pop() || p)
+            },
+            onStream: (info) => {
+              if (info.kind === 'thinking') {
+                if (thinkingStartMs === undefined) thinkingStartMs = this.#now()
+                thinkingChars = info.chars
+              } else {
+                outputChars = info.chars
+                currentPhase = 'responding'
+              }
+              pushLiveProgress()
             },
             onTrace: (item) => {
+              if (item.kind === 'step_start' && item.step) {
+                currentStep = item.step
+                pushLiveProgress()
+                return
+              }
               if (item.kind === 'tool_start') {
                 toolCalls += 1
                 activeTools += 1
                 activeToolLabel = progressToolLabel(item.toolName)
-              } else {
+                activeToolTarget = item.target
+                if (!toolMap.has(item.callId)) toolOrder.push(item.callId)
+                toolMap.set(item.callId, {
+                  toolName: item.toolName,
+                  label: activeToolLabel,
+                  ...(item.target ? { target: item.target } : {}),
+                  status: 'active',
+                })
+              } else if (item.kind === 'tool_end') {
                 activeTools = Math.max(0, activeTools - 1)
+                const existing = toolMap.get(item.callId)
+                if (!existing) toolOrder.push(item.callId)
+                toolMap.set(item.callId, {
+                  toolName: item.toolName,
+                  label: existing?.label ?? progressToolLabel(item.toolName),
+                  ...(item.target ?? existing?.target ? { target: item.target ?? existing?.target } : {}),
+                  status: item.status === 'failed' ? 'failed' : 'done',
+                  ...(item.durationMs !== undefined ? { durationMs: item.durationMs } : {}),
+                })
               }
-              void this.#updateProgressCard(route, progress, reasoningId, account, 'running', startMs, {
-                activeTools,
-                activeToolLabel: activeTools > 0 ? activeToolLabel : undefined,
-                calls: toolCalls,
-              }, combinedSignal)
+              pushLiveProgress()
             },
             onQuestion: async (questions, qSignal) => {
               const answer = await this.questions.ask(
@@ -833,9 +952,9 @@ export class TurnRunner {
       }
 
       // 10. Prepare deliverables & compose rich media plan (type 14 multi-image + text).
-      await this.#updateProgressCard(route, progress, reasoningId, account, 'delivering', startMs, {
-        calls: toolCalls,
-      }, combinedSignal)
+      stopProgressTicker()
+      currentPhase = 'delivering'
+      await this.#updateProgressCard(route, progress, reasoningId, account, 'delivering', startMs, liveExtras(), combinedSignal)
 
       const preparedFiles = account.allowFiles && deliverables.length > 0
         ? (await Promise.all(
@@ -914,8 +1033,9 @@ export class TurnRunner {
       }
 
       this.#store.markJobSent(job.seq, sentId)
+      deliverableNames = preparedFiles.map((f) => f.name)
       await this.#updateProgressCard(route, progress, reasoningId, account, 'completed', startMs, {
-        calls: toolCalls,
+        ...liveExtras(),
         files: preparedFiles.length,
       }, combinedSignal)
       turnHandle.finish('succeeded', this.#now())
@@ -953,6 +1073,7 @@ export class TurnRunner {
       }
       this.#onMetricsChanged?.()
     } finally {
+      stopProgressTicker()
       unregister()
     }
   }

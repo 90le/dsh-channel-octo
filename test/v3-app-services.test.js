@@ -1420,4 +1420,44 @@ describe('v3 app services integration', () => {
 
     await supervisor.stop()
   })
+
+  it('options() resolves reasoningEfforts via llm.resolveModelInfo and persists progressDetail', async () => {
+    const dir = makeTempDir()
+    const vault = makeMemoryVault()
+    const { fetchImpl } = makeFakeFetch()
+    const llm = {
+      listProviders: () => [{ id: 'zai-coding-cn' }],
+      listModels: async () => [{ provider: 'zai-coding-cn', id: 'glm-5.3-flash', name: 'GLM-5.3-Flash' }],
+      resolveModelInfo: async (provider, model) => {
+        if (provider === 'zai-coding-cn' && model === 'glm-5.3-flash') {
+          return { reasoning: { efforts: ['low', 'medium', 'high', 'max'], defaultEffort: 'medium' } }
+        }
+        return undefined
+      },
+    }
+    const ctx = makeMockCtx(dir, { services: { credentials: vault, llm } })
+    const registryDb = new RegistryDb(join(dir, 'registry.sqlite'))
+    const registry = new AccountRegistryService({ registry: registryDb, ctx, credentials: vault, fetchImpl, defaultCwd: dir })
+
+    const opts = await registry.options()
+    assert.deepEqual(opts.models[0].reasoningEfforts, ['low', 'medium', 'high', 'max'])
+
+    const created = await registry.createAccount({
+      revision: registry.accountRevision(),
+      account: { label: 'Rich Card Bot', token: 'bf_rich_progress_1234', cwd: dir, progressDetail: 'standard' },
+    })
+    assert.equal(created.account.progressDetail, 'standard')
+
+    const updated = registry.saveAccountRules(created.account.id, {
+      revision: created.revision,
+      settings: { progressDetail: 'detailed' },
+    })
+    assert.equal(updated.account.progressDetail, 'detailed')
+
+    const summary = registry.toAccountSummary(updated, 'online')
+    assert.equal(summary.progressDetail, 'detailed')
+    assert.equal(summary.config.progressDetail, 'detailed')
+
+    registryDb.close()
+  })
 })

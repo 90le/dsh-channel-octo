@@ -8,6 +8,7 @@
 import {
   ChannelOverrideSchema,
   type ChannelOverride,
+  type ProgressDetail,
   type ProgressExpansion,
   type ThreadRuleMode,
   type TimeoutMs,
@@ -21,6 +22,7 @@ export const CHANNEL_OVERRIDE_KEYS: readonly (keyof ChannelOverride)[] = Object.
   'reasoningEffort',
   'agentPreset',
   'soul',
+  'progressDetail',
   'progressExpansion',
   'autoTranscribeVoice',
   'timeoutMs',
@@ -59,6 +61,10 @@ function isValidToolScope(value: unknown): value is ToolScope {
 
 function isValidProgressExpansion(value: unknown): value is ProgressExpansion {
   return value === 'collapsed' || value === 'list' || value === 'all'
+}
+
+function isValidProgressDetail(value: unknown): value is ProgressDetail {
+  return value === 'minimal' || value === 'standard' || value === 'detailed'
 }
 
 function isValidTimeoutMs(value: unknown): value is TimeoutMs {
@@ -122,7 +128,6 @@ export function validateChannelOverride(raw: unknown): ChannelOverride {
   const hasProvider = result.provider !== undefined
   const hasModel = result.model !== undefined
   if (hasProvider !== hasModel) throw new ChannelOverrideError('invalid_channel_override')
-  if (result.reasoningEffort && !hasModel) throw new ChannelOverrideError('invalid_channel_override')
   return result
 }
 
@@ -145,6 +150,7 @@ export interface AccountConfigLike {
   readonly reasoningEffort?: string
   readonly agentPreset?: string
   readonly soul?: string
+  readonly progressDetail?: ProgressDetail
   readonly progressExpansion?: ProgressExpansion
   readonly autoTranscribeVoice?: boolean
   readonly timeoutMs?: TimeoutMs
@@ -162,6 +168,7 @@ export interface ResolvedChannelConfig {
   readonly reasoningEffort: string
   readonly agentPreset: string
   readonly soul: string
+  readonly progressDetail: ProgressDetail
   readonly progressExpansion: ProgressExpansion
   readonly autoTranscribeVoice: boolean
   readonly timeoutMs?: TimeoutMs
@@ -189,6 +196,9 @@ export function resolveChannelConfig(
   let reasoningEffort = typeof base.reasoningEffort === 'string' ? base.reasoningEffort : ''
   let agentPreset = typeof base.agentPreset === 'string' ? base.agentPreset : ''
   let soul = typeof base.soul === 'string' ? base.soul : ''
+  let progressDetail: ProgressDetail = isValidProgressDetail(base.progressDetail)
+    ? base.progressDetail
+    : 'detailed'
   let progressExpansion: ProgressExpansion = isValidProgressExpansion(base.progressExpansion)
     ? base.progressExpansion
     : 'collapsed'
@@ -240,6 +250,10 @@ export function resolveChannelConfig(
         soul = rawCandidate['soul']
         appliedKeys.push('soul')
       }
+      if (isValidProgressDetail(rawCandidate['progressDetail'])) {
+        progressDetail = rawCandidate['progressDetail']
+        appliedKeys.push('progressDetail')
+      }
       if (isValidProgressExpansion(rawCandidate['progressExpansion'])) {
         progressExpansion = rawCandidate['progressExpansion']
         appliedKeys.push('progressExpansion')
@@ -274,6 +288,7 @@ export function resolveChannelConfig(
     reasoningEffort,
     agentPreset,
     soul,
+    progressDetail,
     progressExpansion,
     autoTranscribeVoice,
     ...(timeoutMs !== undefined ? { timeoutMs } : {}),

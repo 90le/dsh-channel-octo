@@ -110,6 +110,7 @@ export interface DshRunExtras {
   readonly onDeliverables?: (paths: string[]) => void
   readonly onSteer?: (fn: ((text: string, reserve: () => void) => boolean) | undefined) => void
   readonly onTrace?: (item: ProgressTraceItem) => void
+  readonly onStream?: (info: { readonly kind: 'thinking' | 'answering'; readonly chars: number }) => void
 }
 
 export interface AudioFileInput {
@@ -837,6 +838,7 @@ export class DshHost {
         extras.onSteer,
         extras.onTrace,
         Boolean(handle),
+        extras.onStream,
       )
       failure = 'session_flush_failed'
       await ctx.sessions?.flush(agent.session)
@@ -973,12 +975,15 @@ export class DshHost {
     onSteer: DshRunExtras['onSteer'],
     trace: (item: ProgressTraceItem) => void = () => {},
     owned = false,
+    onStream?: DshRunExtras['onStream'],
   ): Promise<string> {
     const requestId = randomUUID()
     authority.requestId = requestId
     let claimedTurn: number | undefined
     let attempt: unknown
     let finalText = ''
+    let thinkingChars = 0
+    let answeringChars = 0
     let open = true
     let turnEnded = false
     let terminalReason: { kind?: string } | undefined
@@ -1224,11 +1229,25 @@ export class DshHost {
               if (
                 attempt !== undefined &&
                 frame?.type === 'chunk' &&
-                frame.attemptId === attempt &&
-                frame.chunk?.type === 'text-delta' &&
-                (frame.chunk.text || frame.chunk.delta)
+                frame.attemptId === attempt
               ) {
-                onStage('responding')
+                const chunkText = frame.chunk?.text || frame.chunk?.delta || ''
+                if (frame.chunk?.type === 'reasoning-delta' && chunkText) {
+                  thinkingChars += chunkText.length
+                  try {
+                    onStream?.({ kind: 'thinking', chars: thinkingChars })
+                  } catch {
+                    // Presentation observers must not alter turn semantics.
+                  }
+                } else if (frame.chunk?.type === 'text-delta' && chunkText) {
+                  answeringChars += chunkText.length
+                  try {
+                    onStream?.({ kind: 'answering', chars: answeringChars })
+                  } catch {
+                    // Presentation observers must not alter turn semantics.
+                  }
+                  onStage('responding')
+                }
               }
             },
             { global: true },

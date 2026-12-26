@@ -256,10 +256,10 @@ function questionFor(
     question: {
       id: 'approval-' + randomUUID(),
       intent: 'approval',
-      header: 'DSH 工具权限审批',
+      header: '工具权限审批',
       question: complete
         ? '是否仅批准下面这一次工具调用？不授权后续调用或整个会话。跳过、取消或超时均不执行。'
-        : '操作信息缺失、已脱敏或未完整展示，此处不能批准。拒绝或取消后，请在 DSH 中核对并重新发起。',
+        : '操作信息缺失、已脱敏或未完整展示，此处不能批准。拒绝或取消后，请在工作台中核对并重新发起。',
       detail: detail.text,
       multiSelect: false,
       options: labels.map((label) => ({ label })),

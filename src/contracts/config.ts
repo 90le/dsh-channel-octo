@@ -28,6 +28,9 @@ export type ProgressMode = Infer<typeof ProgressModeSchema>
 export const ProgressExpansionSchema = s.enum(['collapsed', 'list', 'all'] as const)
 export type ProgressExpansion = Infer<typeof ProgressExpansionSchema>
 
+export const ProgressDetailSchema = s.enum(['minimal', 'standard', 'detailed'] as const)
+export type ProgressDetail = Infer<typeof ProgressDetailSchema>
+
 export const ToolScopeSchema = s.enum(['private', 'owner', 'admitted'] as const)
 export type ToolScope = Infer<typeof ToolScopeSchema>
 
@@ -97,6 +100,7 @@ export const ChannelOverrideSchema = s.object({
   reasoningEffort: s.optional(s.string({ min: 1, max: 64, noControlChars: true })),
   agentPreset: s.optional(s.string({ min: 1, max: 128, noControlChars: true })),
   soul: s.optional(s.string({ max: 8_192 })),
+  progressDetail: s.optional(ProgressDetailSchema),
   progressExpansion: s.optional(ProgressExpansionSchema),
   autoTranscribeVoice: s.optional(s.boolean()),
   timeoutMs: s.optional(TimeoutMsSchema),
@@ -134,6 +138,7 @@ export const AccountRecordSchema = s.object({
   mentionPolicy: MentionPolicySchema,
   threadRuleMode: ThreadRuleModeSchema,
   progress: ProgressModeSchema,
+  progressDetail: s.optional(ProgressDetailSchema),
   progressExpansion: ProgressExpansionSchema,
   timeoutMs: TimeoutMsSchema,
   maxConcurrentTurns: s.integer({ min: 1, max: MAX_CONCURRENT_TURNS }),
@@ -162,6 +167,7 @@ export const AccountCreateInputSchema = s.object({
     senderPolicy: s.optional(SenderPolicySchema),
     allowedUids: s.optional(s.array(UidSchema, { max: 20 })),
     idleMinutes: s.optional(IdleMinutesSchema),
+    progressDetail: s.optional(ProgressDetailSchema),
     progressExpansion: s.optional(ProgressExpansionSchema),
     sendMode: s.optional(SendModeSchema),
     dmCommands: s.optional(CommandPolicySchema),
@@ -188,6 +194,7 @@ export const AccountUpdateInputSchema = s.object({
     senderPolicy: s.optional(SenderPolicySchema),
     allowedUids: s.optional(s.array(UidSchema, { max: 20 })),
     idleMinutes: s.optional(IdleMinutesSchema),
+    progressDetail: s.optional(ProgressDetailSchema),
     progressExpansion: s.optional(ProgressExpansionSchema),
     sendMode: s.optional(SendModeSchema),
     dmCommands: s.optional(CommandPolicySchema),
@@ -207,6 +214,7 @@ export const AccountRulesUpdateSchema = s.object({
     allowedGroupIds: s.optional(s.array(ChannelIdSchema, { max: 50 })),
     allowedThreadIds: s.optional(s.array(ChannelIdSchema, { max: 50 })),
     progress: s.optional(ProgressModeSchema),
+    progressDetail: s.optional(ProgressDetailSchema),
     timeoutMs: s.optional(TimeoutMsSchema),
     maxConcurrentTurns: s.optional(s.integer({ min: 1, max: MAX_CONCURRENT_TURNS })),
     autoTranscribeVoice: s.optional(s.boolean()),

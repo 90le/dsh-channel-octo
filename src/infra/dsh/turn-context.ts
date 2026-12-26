@@ -343,10 +343,15 @@ export function mountChannelTools(
 
 // ---------- Safe Progress Event Extractor ----------
 
+import { redactSecrets } from '../../core/index.ts'
+
 export interface ProgressTraceItem {
-  readonly kind: 'tool_start' | 'tool_end'
+  readonly kind: 'tool_start' | 'tool_end' | 'step_start'
   readonly callId: string
   readonly toolName: string
+  readonly step?: number
+  readonly target?: string
+  readonly durationMs?: number
   readonly summary?: string
   readonly status?: 'completed' | 'failed'
 }
@@ -365,36 +370,127 @@ function safeId(value: unknown): string | undefined {
   return typeof value === 'string' && /^[\w:./-]{1,256}$/.test(value) ? value : undefined
 }
 
-export function createProgressEvents(): ProgressEventsExtractor {
-  const names = new Map<string, string>()
+function shortenTarget(raw: string, maxLen = 48): string {
+  const scrubbed = redactSecrets(raw)
+    .replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (!scrubbed) return ''
+  const chars = Array.from(scrubbed)
+  return chars.length <= maxLen ? scrubbed : chars.slice(0, maxLen).join('') + '…'
+}
+
+function basenameOf(p: string): string {
+  const parts = p.split(/[\\/]/).filter(Boolean)
+  return parts.length > 0 ? parts[parts.length - 1]! : p
+}
+
+function safeUrlTarget(raw: string): string {
+  try {
+    const u = new URL(raw)
+    return shortenTarget(`${u.hostname}${u.pathname === '/' ? '' : u.pathname}`, 48)
+  } catch {
+    return shortenTarget(raw, 48)
+  }
+}
+
+function extractToolTarget(rawArgs: unknown): string | undefined {
+  let args: Record<string, unknown> | undefined
+  if (typeof rawArgs === 'string') {
+    if (!rawArgs.trim() || rawArgs.length > 16_384) return undefined
+    try {
+      const parsed = JSON.parse(rawArgs) as unknown
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        args = parsed as Record<string, unknown>
+      }
+    } catch {
+      return undefined
+    }
+  } else if (rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)) {
+    args = rawArgs as Record<string, unknown>
+  }
+  if (!args) return undefined
+
+  for (const key of ['purpose', 'description', 'summary'] as const) {
+    const val = args[key]
+    if (typeof val === 'string' && val.trim()) return shortenTarget(val, 42)
+  }
+  for (const key of ['Path', 'path', 'file', 'filePath', 'filename'] as const) {
+    const val = args[key]
+    if (typeof val === 'string' && val.trim()) return shortenTarget(basenameOf(val), 42)
+  }
+  for (const key of ['CommandLine', 'command', 'cmd'] as const) {
+    const val = args[key]
+    if (typeof val === 'string' && val.trim()) {
+      const firstLine = val.split(/\r?\n/)[0] ?? val
+      return shortenTarget(firstLine, 38)
+    }
+  }
+  for (const key of ['query', 'pattern', 'search'] as const) {
+    const val = args[key]
+    if (typeof val === 'string' && val.trim()) return shortenTarget(val, 36)
+  }
+  for (const key of ['url', 'URL'] as const) {
+    const val = args[key]
+    if (typeof val === 'string' && val.trim()) return safeUrlTarget(val)
+  }
+  for (const key of ['channel_id', 'channelId', 'group_no'] as const) {
+    const val = args[key]
+    if (typeof val === 'string' && val.trim()) return shortenTarget(val, 24)
+  }
+  return undefined
+}
+
+export function createProgressEvents(now: () => number = Date.now): ProgressEventsExtractor {
+  const active = new Map<string, { toolName: string; startedMs: number; target?: string }>()
   return {
     extract(event) {
       if (!event?.type || !event.data) return undefined
+      if (event.type === 'step/start') {
+        const rawStep = event.data['step']
+        if (typeof rawStep === 'number' && Number.isInteger(rawStep) && rawStep > 0) {
+          return {
+            kind: 'step_start',
+            callId: `step:${rawStep}`,
+            toolName: 'step',
+            step: rawStep,
+          }
+        }
+        return undefined
+      }
       if (event.type === 'tool/call') {
         const callId = safeId(event.data['callId'])
         if (!callId) return undefined
         const toolName = scrubToolName(event.data['name'])
-        if (names.size < 256) names.set(callId, toolName)
-        return { kind: 'tool_start', callId, toolName }
+        const target = extractToolTarget(event.data['arguments'] ?? event.data['input'])
+        if (active.size < 256) {
+          active.set(callId, { toolName, startedMs: now(), ...(target ? { target } : {}) })
+        }
+        return { kind: 'tool_start', callId, toolName, ...(target ? { target } : {}) }
       }
       if (event.type === 'tool/result') {
         const msg = event.data['message'] as Record<string, unknown> | undefined
         const callId = safeId(msg?.['toolCallId'])
         if (!callId) return undefined
-        const toolName = names.get(callId) ?? '未提供工具名称'
-        names.delete(callId)
+        const prev = active.get(callId)
+        const toolName = prev?.toolName ?? '未提供工具名称'
+        const durationMs = prev ? Math.max(0, now() - prev.startedMs) : undefined
+        const target = prev?.target
+        active.delete(callId)
         const isError = event.data['isError'] === true || msg?.['isError'] === true
         return {
           kind: 'tool_end',
           callId,
           toolName,
+          ...(target ? { target } : {}),
+          ...(durationMs !== undefined ? { durationMs } : {}),
           status: isError ? 'failed' : 'completed',
         }
       }
       return undefined
     },
     clear() {
-      names.clear()
+      active.clear()
     },
   }
 }

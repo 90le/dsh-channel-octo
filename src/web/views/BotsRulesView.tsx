@@ -6,6 +6,7 @@ import type {
   ChannelPolicy,
   ChannelSummary,
   MentionPolicy,
+  ProgressDetail,
   ProgressExpansion,
   ProgressMode,
   ThreadRuleMode,
@@ -123,6 +124,7 @@ export function BotsRulesView({
   const [mentionPolicy, setMentionPolicy] = useState<MentionPolicy>('required')
   const [threadRuleMode, setThreadRuleMode] = useState<ThreadRuleMode>('inherit-group')
   const [progress, setProgress] = useState<ProgressMode>('auto')
+  const [progressDetail, setProgressDetail] = useState<ProgressDetail>('detailed')
   const [maxConcurrentTurns, setMaxConcurrentTurns] = useState(3)
   const [timeoutAmount, setTimeoutAmount] = useState(3)
   const [timeoutUnit, setTimeoutUnit] = useState<TimeoutUnit>('min')
@@ -138,6 +140,7 @@ export function BotsRulesView({
   const [ovModel, setOvModel] = useState('')
   const [ovEffort, setOvEffort] = useState('')
   const [ovPreset, setOvPreset] = useState('')
+  const [ovDetail, setOvDetail] = useState<'' | ProgressDetail>('')
   const [ovExpansion, setOvExpansion] = useState<'' | ProgressExpansion>('')
   const [ovThreadMode, setOvThreadMode] = useState<'' | ThreadRuleMode>('')
   const [ovSoul, setOvSoul] = useState('')
@@ -151,6 +154,7 @@ export function BotsRulesView({
     setMentionPolicy(cfg.mentionPolicy)
     setThreadRuleMode(cfg.threadRuleMode)
     setProgress(cfg.progress)
+    setProgressDetail(cfg.progressDetail ?? 'detailed')
     setMaxConcurrentTurns(cfg.maxConcurrentTurns)
     const split = splitTimeout(cfg.timeoutMs)
     setTimeoutAmount(split.amount)
@@ -189,6 +193,7 @@ export function BotsRulesView({
         mentionPolicy: activeAccount.config?.transport === 'websocket' ? mentionPolicy : 'required',
         threadRuleMode,
         progress,
+        progressDetail,
         timeoutMs,
         maxConcurrentTurns: concurrency,
         autoTranscribeVoice,
@@ -224,6 +229,7 @@ export function BotsRulesView({
     setOvModel(ov?.model ?? '')
     setOvEffort(ov?.reasoningEffort ?? '')
     setOvPreset(ov?.agentPreset ?? '')
+    setOvDetail(ov?.progressDetail ?? '')
     setOvExpansion(ov?.progressExpansion ?? '')
     setOvThreadMode(ov?.threadRuleMode ?? '')
     setOvSoul(ov?.soul ?? '')
@@ -273,6 +279,7 @@ export function BotsRulesView({
     if (ovModel) patch.model = ovModel
     if (ovEffort) patch.reasoningEffort = ovEffort
     if (ovPreset) patch.agentPreset = ovPreset
+    if (ovDetail) patch.progressDetail = ovDetail
     if (ovExpansion) patch.progressExpansion = ovExpansion
     if (ovThreadMode) patch.threadRuleMode = ovThreadMode
     if (ovSoul.trim()) patch.soul = ovSoul
@@ -287,6 +294,7 @@ export function BotsRulesView({
         setOvModel('')
         setOvEffort('')
         setOvPreset('')
+        setOvDetail('')
         setOvExpansion('')
         setOvThreadMode('')
         setOvSoul('')
@@ -329,10 +337,12 @@ export function BotsRulesView({
     () => (ovProvider ? modelChoices.filter((m) => m.provider === ovProvider) : modelChoices),
     [modelChoices, ovProvider],
   )
-  const ovModelMeta = useMemo(
-    () => modelChoices.find((m) => m.model === ovModel && (!ovProvider || m.provider === ovProvider)),
-    [modelChoices, ovProvider, ovModel],
-  )
+  const ovModelMeta = useMemo(() => {
+    const targetProvider = ovProvider || activeAccount?.provider || ''
+    const targetModel = ovModel || activeAccount?.model || ''
+    if (!targetModel) return undefined
+    return modelChoices.find((m) => m.model === targetModel && (!targetProvider || m.provider === targetProvider))
+  }, [modelChoices, ovProvider, ovModel, activeAccount?.provider, activeAccount?.model])
 
   return (
     <div className="dsho-v3-view">
@@ -573,6 +583,20 @@ export function BotsRulesView({
             ]}
           />
 
+          {progress === 'auto' && (
+            <ChoiceCards
+              label={t('rulesProgressDetail')}
+              value={progressDetail}
+              disabled={!canManage}
+              onChange={setProgressDetail}
+              options={[
+                { value: 'minimal', title: t('detailMinimalTitle'), description: t('detailMinimalDesc') },
+                { value: 'standard', title: t('detailStandardTitle'), description: t('detailStandardDesc') },
+                { value: 'detailed', title: t('detailDetailedTitle'), description: t('detailDetailedDesc') },
+              ]}
+            />
+          )}
+
           <div className="dsho-v3-grid-3">
             <Field label={t('rulesConcurrency')} htmlFor="dsho-rule-conc" hint={t('rulesConcurrencyHint')}>
               <input
@@ -757,6 +781,9 @@ export function BotsRulesView({
                     {(ovModelMeta?.reasoningEfforts ?? []).map((eff) => (
                       <option key={eff} value={eff}>{eff}</option>
                     ))}
+                    {ovEffort && !(ovModelMeta?.reasoningEfforts ?? []).includes(ovEffort) && (
+                      <option value={ovEffort}>{ovEffort}</option>
+                    )}
                   </select>
                 </Field>
               </div>
@@ -774,6 +801,21 @@ export function BotsRulesView({
                     {(options?.agentPresets ?? []).map((preset) => (
                       <option key={preset.id} value={preset.id}>{preset.label}</option>
                     ))}
+                  </select>
+                </Field>
+
+                <Field label={t('overridesProgressDetail')} htmlFor="dsho-ov-detail">
+                  <select
+                    id="dsho-ov-detail"
+                    className="dsho-v3-select"
+                    value={ovDetail}
+                    disabled={!canManage}
+                    onChange={(event) => setOvDetail(event.target.value as '' | ProgressDetail)}
+                  >
+                    <option value="">{t('none')}</option>
+                    <option value="minimal">{t('detailMinimal')}</option>
+                    <option value="standard">{t('detailStandard')}</option>
+                    <option value="detailed">{t('detailDetailed')}</option>
                   </select>
                 </Field>
 

@@ -281,6 +281,7 @@ export class AccountRegistryService {
       mentionPolicy: 'required',
       threadRuleMode: 'thread-only',
       progress: 'auto',
+      progressDetail: input.progressDetail ?? 'detailed',
       progressExpansion: input.progressExpansion ?? 'collapsed',
       timeoutMs: DEFAULT_REPLY_TIMEOUT_MS,
       maxConcurrentTurns: 4,
@@ -332,6 +333,7 @@ export class AccountRegistryService {
       ...(patch.senderPolicy !== undefined ? { senderPolicy: patch.senderPolicy } : {}),
       ...(patch.allowedUids !== undefined ? { allowedUids: patch.allowedUids } : {}),
       ...(patch.idleMinutes !== undefined ? { idleMinutes: patch.idleMinutes } : {}),
+      ...(patch.progressDetail !== undefined ? { progressDetail: patch.progressDetail } : {}),
       ...(patch.progressExpansion !== undefined ? { progressExpansion: patch.progressExpansion } : {}),
       ...(patch.sendMode !== undefined ? { sendMode: patch.sendMode } : {}),
       ...(patch.dmCommands !== undefined ? { dmCommands: patch.dmCommands } : {}),
@@ -386,6 +388,7 @@ export class AccountRegistryService {
         ...(patch.allowedGroupIds !== undefined ? { allowedGroupIds: patch.allowedGroupIds } : {}),
         ...(patch.allowedThreadIds !== undefined ? { allowedThreadIds: patch.allowedThreadIds } : {}),
         ...(patch.progress !== undefined ? { progress: patch.progress } : {}),
+        ...(patch.progressDetail !== undefined ? { progressDetail: patch.progressDetail } : {}),
         ...(patch.timeoutMs !== undefined ? { timeoutMs: patch.timeoutMs } : {}),
         ...(patch.maxConcurrentTurns !== undefined ? { maxConcurrentTurns: patch.maxConcurrentTurns } : {}),
         ...(patch.autoTranscribeVoice !== undefined ? { autoTranscribeVoice: patch.autoTranscribeVoice } : {}),
@@ -434,6 +437,7 @@ export class AccountRegistryService {
       agentPreset: acc.agentPreset ?? '',
       toolScope: acc.toolScope,
       idleMinutes: acc.idleMinutes,
+      progressDetail: acc.progressDetail ?? 'detailed',
       progressExpansion: acc.progressExpansion,
       sendMode: acc.sendMode,
       dmCommands: acc.dmCommands,
@@ -455,6 +459,7 @@ export class AccountRegistryService {
         mentionPolicy: acc.mentionPolicy,
         threadRuleMode: acc.threadRuleMode,
         progress: acc.progress,
+        progressDetail: acc.progressDetail ?? 'detailed',
         progressExpansion: acc.progressExpansion,
         timeoutMs: acc.timeoutMs,
         maxConcurrentTurns: acc.maxConcurrentTurns,
@@ -475,22 +480,29 @@ export class AccountRegistryService {
 
     const llm = this.#ctx?.get?.('llm') as {
       listProviders?: () => Promise<Array<{ id?: string; name?: string } | string>> | Array<{ id?: string; name?: string } | string>
-      listModels?: (provider?: string) => Promise<Array<{ id?: string; model?: string; provider?: string; label?: string; name?: string; reasoningEfforts?: string[] }>> | Array<{ id?: string; model?: string; provider?: string; label?: string; name?: string; reasoningEfforts?: string[] }>
+      listModels?: (provider?: string) => Promise<Array<{ id?: string; model?: string; provider?: string; label?: string; name?: string; reasoningEfforts?: string[]; reasoning?: { efforts?: readonly string[]; defaultEffort?: string } }>> | Array<{ id?: string; model?: string; provider?: string; label?: string; name?: string; reasoningEfforts?: string[]; reasoning?: { efforts?: readonly string[]; defaultEffort?: string } }>
+      resolveModelInfo?: (provider: string, model: string, signal?: AbortSignal) => Promise<{ reasoning?: { efforts?: readonly string[]; defaultEffort?: string } } | undefined>
     } | undefined
 
     const seenModels = new Set<string>()
-    const addModel = (item: { id?: string; model?: string; provider?: string; label?: string; name?: string; reasoningEfforts?: string[] }, fallbackProvider?: string): void => {
+    const extractEfforts = (raw: unknown): string[] => {
+      if (!Array.isArray(raw)) return []
+      return raw.filter((e): e is string => typeof e === 'string' && e.length > 0)
+    }
+    const addModel = (item: { id?: string; model?: string; provider?: string; label?: string; name?: string; reasoningEfforts?: string[]; reasoning?: { efforts?: readonly string[]; defaultEffort?: string } }, fallbackProvider?: string): void => {
       const provider = typeof item.provider === 'string' && item.provider ? item.provider : (fallbackProvider ?? '')
       const model = typeof item.model === 'string' && item.model ? item.model : (typeof item.id === 'string' ? item.id : '')
       if (!provider || !model) return
       const key = `${provider}/${model}`
       if (seenModels.has(key)) return
       seenModels.add(key)
+      const directEfforts = extractEfforts(item.reasoningEfforts)
+      const nestedEfforts = extractEfforts(item.reasoning?.efforts)
       models.push({
         provider,
         model,
         label: typeof item.label === 'string' && item.label ? item.label : (typeof item.name === 'string' && item.name ? item.name : model),
-        reasoningEfforts: Array.isArray(item.reasoningEfforts) ? item.reasoningEfforts : [],
+        reasoningEfforts: directEfforts.length > 0 ? directEfforts : nestedEfforts,
       })
     }
 
@@ -522,6 +534,22 @@ export class AccountRegistryService {
         // Degrade cleanly if host catalog fails.
       }
     }
+    if (typeof llm?.resolveModelInfo === 'function' && models.length > 0) {
+      await Promise.all(
+        models.map(async (entry, idx) => {
+          try {
+            const resolved = await llm.resolveModelInfo!(entry.provider, entry.model)
+            const efforts = extractEfforts(resolved?.reasoning?.efforts)
+            if (efforts.length > 0) {
+              models[idx] = { ...entry, reasoningEfforts: efforts }
+            }
+          } catch {
+            // Skip per-model resolve failures so other models still report their efforts.
+          }
+        }),
+      )
+    }
+
     if (models.length === 0) {
       const def = this.#ctx?.agentDefaultModel?.currentSelection?.()
       if (def?.provider && def?.model) {

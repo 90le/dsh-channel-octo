@@ -195,12 +195,12 @@ function presentation(
   const prefix = total > 1 ? `（${index + 1}/${total}）` : ''
   const titleBase =
     intent?.kind === 'plan-review'
-      ? 'DSH 等待你审批方案'
+      ? '等待你审批方案'
       : intent?.kind === 'approval'
         ? intent.subject?.name
-          ? `DSH 等待批准：${cut(intent.subject.name, 40)}`
-          : 'DSH 等待你的批准'
-        : 'DSH 等待你的回答'
+          ? `等待批准：${cut(intent.subject.name, 40)}`
+          : '等待你的批准'
+        : '等待你的回答'
   const title = titleBase + prefix
   const questionText =
     (intent?.kind === 'approval' && localizedText(intent.display?.question)) || question.question
@@ -250,7 +250,7 @@ export class QuestionBridge {
     this.#store.finishQuestionCard(binding.messageId, summary)
     if (signal?.aborted) return
     try {
-      const title = binding.questionTitle?.replace('DSH 等待你的回答', 'DSH 提问回执') ?? 'DSH 提问回执'
+      const title = binding.questionTitle?.replace('等待你的回答', '提问回执') ?? '提问回执'
       if (typeof this.#api.editProgress !== 'function') throw new Error('edit_unavailable')
       await this.#api.editProgress(binding.route, binding.messageId, { title, text: summary }, undefined, false, signal ?? new AbortController().signal)
       this.#store.questionFeedbackSent(binding.messageId)
@@ -278,7 +278,7 @@ export class QuestionBridge {
       await this.closeCard(
         binding,
         binding.questionSummary ??
-          'DSH 服务已重新连接，上次提问的等待已结束。这张旧卡片不能继续提交，请重新发起提问。',
+          '服务已重新连接，上次提问的等待已结束。这张旧卡片不能继续提交，请重新发起提问。',
         signal,
       )
     }
@@ -458,7 +458,7 @@ export class QuestionBridge {
     const result = parseAnswer(current.question, input)
     current.summary =
       `已收到第 ${current.index + 1}/${current.total} 题的答案。` +
-      (current.index + 1 < current.total ? '请继续回答下一张提问卡。' : '答案已交给 DSH，正在继续处理。') +
+      (current.index + 1 < current.total ? '请继续回答下一张提问卡。' : '答案已提交，正在继续处理。') +
       '\n' +
       (result.selected.length
         ? `已选择：${result.selected.join('、')}`
@@ -476,7 +476,7 @@ export class QuestionBridge {
     if (current.binding) {
       await this.closeCard(
         current.binding,
-        '本次卡片答案格式无效，尚未提交。请按随后提示直接回复文字；DSH 仍在等待你的答案。',
+        '本次卡片答案格式无效，尚未提交。请按随后提示直接回复文字；仍在等待你的答案。',
         current.signal,
       )
     }

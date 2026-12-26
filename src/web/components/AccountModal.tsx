@@ -4,6 +4,7 @@ import type {
   AccountSummary,
   CommandPolicy,
   IdleMinutes,
+  ProgressDetail,
   ProgressExpansion,
   SendMode,
   SenderPolicy,
@@ -76,6 +77,7 @@ export function AccountModal({
   const [groupCommands, setGroupCommands] = useState<CommandPolicy>('safe')
   const [allowFiles, setAllowFiles] = useState(true)
   const [autoTranscribeVoice, setAutoTranscribeVoice] = useState(false)
+  const [progressDetail, setProgressDetail] = useState<ProgressDetail>('detailed')
   const [progressExpansion, setProgressExpansion] = useState<ProgressExpansion>('collapsed')
 
   // Workspace instruction editor state (edit mode only)
@@ -112,6 +114,7 @@ export function AccountModal({
       setGroupCommands(account.groupCommands)
       setAllowFiles(account.allowFiles)
       setAutoTranscribeVoice(account.autoTranscribeVoice)
+      setProgressDetail(account.progressDetail ?? 'detailed')
       setProgressExpansion(account.progressExpansion)
     } else {
       const defaultWorkspace = options?.workspaces[0]?.path ?? ''
@@ -134,6 +137,7 @@ export function AccountModal({
       setGroupCommands('safe')
       setAllowFiles(true)
       setAutoTranscribeVoice(false)
+      setProgressDetail('detailed')
       setProgressExpansion('collapsed')
     }
   }, [open, account, options])
@@ -183,6 +187,7 @@ export function AccountModal({
       groupCommands,
       allowFiles,
       autoTranscribeVoice,
+      progressDetail,
       progressExpansion,
     }
     if (isEdit && account) {
@@ -460,6 +465,9 @@ export function AccountModal({
                 {(selectedModelMeta?.reasoningEfforts ?? []).map((effort) => (
                   <option key={effort} value={effort}>{effort}</option>
                 ))}
+                {reasoningEffort && !(selectedModelMeta?.reasoningEfforts ?? []).includes(reasoningEffort) && (
+                  <option value={reasoningEffort}>{reasoningEffort}</option>
+                )}
               </select>
             </Field>
           </div>
@@ -585,6 +593,19 @@ export function AccountModal({
               >
                 <option value="safe">{t('cmdPolicySafe')}</option>
                 <option value="off">{t('cmdPolicyOff')}</option>
+              </select>
+            </Field>
+
+            <Field label={t('fieldProgressDetail')} htmlFor="dsho-acc-detail">
+              <select
+                id="dsho-acc-detail"
+                className="dsho-v3-select"
+                value={progressDetail}
+                onChange={(event) => setProgressDetail(event.target.value as ProgressDetail)}
+              >
+                <option value="minimal">{t('detailMinimal')}</option>
+                <option value="standard">{t('detailStandard')}</option>
+                <option value="detailed">{t('detailDetailed')}</option>
               </select>
             </Field>
 

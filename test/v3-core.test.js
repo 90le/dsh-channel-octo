@@ -366,3 +366,55 @@ test('text: markdown, rich-media (type 14), and secret redaction', () => {
   assert.equal(redacted.nested.note.includes('app_another'), false)
   assert.equal(redacted.nested.note.includes('eyJhbGci'), false)
 })
+
+test('progress cards: zero DSH wording and minimal/standard/detailed live dashboard rendering', () => {
+  for (const label of Object.values(PROGRESS_LABELS)) {
+    assert.equal(/DSH/i.test(label), false, `PROGRESS_LABELS must not contain DSH: ${label}`)
+  }
+
+  const base = {
+    mode: 'compact',
+    reasoningId: 'r-rich-1',
+    phase: 'responding',
+    seconds: 12,
+    step: 2,
+    thinkingSeconds: 4,
+    thinkingChars: 1280,
+    outputChars: 420,
+    ttftMs: 715,
+    calls: 2,
+    files: 1,
+    deliverableNames: ['report.pdf'],
+    toolTimeline: [
+      { toolName: 'read_file', target: 'turn-runner.ts', status: 'done', durationMs: 210 },
+      { toolName: 'exec_command', target: 'npm test', status: 'active' },
+    ],
+    expansion: 'all',
+  }
+
+  const minimal = renderProgressFrame({ ...base, detailLevel: 'minimal' })
+  const minJson = JSON.stringify(minimal)
+  assert.equal(/DSH/i.test(minJson), false)
+  assert.equal(minJson.includes('turn-runner.ts'), false)
+  assert.equal(minJson.includes('实时动态'), false)
+
+  const standard = renderProgressFrame({ ...base, detailLevel: 'standard' })
+  const stdJson = JSON.stringify(standard)
+  assert.equal(/DSH/i.test(stdJson), false)
+  assert.ok(stdJson.includes('执行轨迹'))
+  assert.ok(stdJson.includes('第 2 步'))
+  assert.equal(stdJson.includes('深度思考：'), false)
+
+  const detailed = renderProgressFrame({ ...base, detailLevel: 'detailed' })
+  const detJson = JSON.stringify(detailed)
+  assert.equal(/DSH/i.test(detJson), false)
+  assert.ok(detJson.includes('实时动态'))
+  assert.ok(detJson.includes('1,280 字符'))
+  assert.ok(detJson.includes('420 字'))
+  assert.ok(detJson.includes('首字 715ms'))
+  assert.ok(detJson.includes('turn-runner.ts'))
+  assert.ok(detJson.includes('210ms'))
+  assert.ok(detJson.includes('report.pdf'))
+  assert.ok(detJson.includes('工具执行'))
+  assert.ok(detJson.includes('文件交付'))
+})
