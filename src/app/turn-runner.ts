@@ -18,21 +18,32 @@ import type {
 } from '../contracts/index.ts'
 import {
   DshTurnFSM,
+  INTERACTIVE_CARD_TTL_MS,
+  InteractiveCardError,
   PROGRESS_LABELS,
   ProgressFrameDeduper,
   WafFallbackState,
   boundedMarkdown,
+  buildReceiptCardFrame,
   buildRichTextPayload,
   composeRichMediaPlan,
   conversationKey,
+  createInteractiveCard,
   finalMentions,
+  parseCardAction,
   parseSafeCommand,
+  permitsRoute,
   progressToolLabel,
   renderProgressFrame,
+  resolveCardAction,
   resolveChannelConfig,
+  supportsInteractiveProfile,
   textSegments,
   unwrapOctoCardReply,
   validateChannelOverride,
+  type InteractiveCardBinding,
+  type InteractiveCardForm,
+  type InteractiveInputSpec,
   type ProgressPhase,
   type ProgressTimelineEntry,
   type WafErrorLike,
@@ -208,19 +219,95 @@ export class TurnRunner {
     this.#now = options.now ?? Date.now
     this.#log = options.log ?? (() => {})
 
+    const makeAccountScope = (): string => {
+      const acc = this.#getAccount()
+      return JSON.stringify([this.#getApiBase().replace(/\/+$/, ''), acc.spaceId, acc.botUid])
+    }
+
     this.questions = new QuestionBridge({
       api: {
         send: (channelId, text, signal, channelType, replyToId) =>
           this.#api.send(channelId, text, signal, channelType as ChannelType, replyToId),
-        editProgress: (route, messageId, frame, _key, final, signal) =>
-          this.#api.editProgress(
+        editProgress: (route, messageId, frame, _key, final, signal) => {
+          const receipt = buildReceiptCardFrame(frame.title, frame.text, final ? 'Good' : 'Default')
+          return this.#api.editProgress(
             { channel_id: route.channel_id, channel_type: route.channel_type as ChannelType },
             messageId,
-            frame,
+            receipt as unknown as Record<string, unknown>,
             1,
-            !final,
+            false,
             signal,
-          ),
+          )
+        },
+      },
+      sendCard: async (route, rawCard, signal, authorize) => {
+        if (!this.wafState.canSendCard()) {
+          throw new InteractiveCardError('card_profile_unavailable', true)
+        }
+        const form = rawCard as unknown as InteractiveCardForm
+        let profile: Record<string, unknown> | undefined
+        try {
+          profile = await this.#api.cardProfile(signal) as Record<string, unknown>
+        } catch (err) {
+          this.recordCardError(err)
+          if (err && typeof err === 'object') {
+            (err as { cardNotSent?: boolean }).cardNotSent = true
+          }
+          throw err
+        }
+        const limitsObj = profile?.['limits'] && typeof profile['limits'] === 'object'
+          ? (profile['limits'] as Record<string, unknown>)
+          : undefined
+        const maxInputTextBytes = typeof limitsObj?.['max_input_text_bytes'] === 'number' && Number.isSafeInteger(limitsObj['max_input_text_bytes'])
+          ? Math.min(limitsObj['max_input_text_bytes'], 4000)
+          : 4000
+        const maxInputsBytes = typeof limitsObj?.['max_inputs_bytes'] === 'number' && Number.isSafeInteger(limitsObj['max_inputs_bytes'])
+          ? Math.min(limitsObj['max_inputs_bytes'], 16 * 1024)
+          : 16 * 1024
+
+        let activeForm = form
+        let built = createInteractiveCard(activeForm, { maxInputTextBytes })
+        if (!supportsInteractiveProfile(profile, built.payload) && Array.isArray(form.inputs) && form.inputs.length > 1) {
+          // Graceful downgrade: if Input.Text is not advertised, keep the interactive choice buttons.
+          const choiceOnly = form.inputs.filter((spec) => spec.kind === 'choice')
+          if (choiceOnly.length > 0) {
+            activeForm = { ...form, inputs: choiceOnly }
+            built = createInteractiveCard(activeForm, { maxInputTextBytes })
+          }
+        }
+        if (!supportsInteractiveProfile(profile, built.payload)) {
+          throw new InteractiveCardError('card_profile_unavailable', true)
+        }
+        if (authorize() !== true) throw new InteractiveCardError('octo_access_denied', true)
+
+        const { type: _type, ...frame } = built.payload
+        const messageId = await this.#api.progressCard(
+          { channel_id: route.channel_id, channel_type: route.channel_type as ChannelType },
+          frame as unknown as Record<string, unknown>,
+          signal,
+        )
+        const acc = this.#getAccount()
+        const binding: QuestionCardBinding = {
+          messageId,
+          route: { channel_id: route.channel_id, channel_type: route.channel_type },
+          accountScope: makeAccountScope(),
+          spaceId: acc.spaceId,
+          operatorUid: route.operatorUid,
+          cardNonce: built.nonce,
+          actionIds: activeForm.actions.map((a) => a.id),
+          choice: activeForm.choice
+            ? {
+                id: activeForm.choice.id,
+                values: activeForm.choice.options.map((o) => o.value),
+                multi: activeForm.choice.multi === true,
+                required: activeForm.choice.required !== false,
+              }
+            : null,
+          ...(activeForm.inputs ? { inputSpecs: activeForm.inputs as unknown as readonly Record<string, unknown>[] } : {}),
+          inputLimits: { max_input_text_bytes: maxInputTextBytes, max_inputs_bytes: maxInputsBytes },
+          expiresAt: this.#now() + INTERACTIVE_CARD_TTL_MS,
+        }
+        return { binding }
       },
       store: {
         bindCard: (binding) => {
@@ -240,6 +327,100 @@ export class TurnRunner {
       },
       log: this.#log,
     })
+  }
+
+  /**
+   * Intercept a plain-text chat reply when the same sender has an active question in this channel.
+   * Never intercepts `/stop`. Returns true if the message answered the pending question.
+   */
+  tryAnswerQuestionText(admitted: {
+    readonly sender: string
+    readonly channelId: string
+    readonly channelType: number
+    readonly text: string
+    readonly command?: string
+  }): boolean {
+    if (admitted.command === 'stop') return false
+    const pending = this.questions.match({
+      sender: admitted.sender,
+      channelId: admitted.channelId,
+      channelType: admitted.channelType,
+    })
+    if (!pending) return false
+    return this.questions.text(pending, admitted.text)
+  }
+
+  /**
+   * Route an Octo `card_action` event into the active interactive question/approval card.
+   */
+  async handleCardEvent(rawEvent: unknown, signal?: AbortSignal): Promise<boolean> {
+    const action = parseCardAction(rawEvent)
+    if (!action) return false
+    const binding = (this.questions.current?.binding?.messageId === action.messageId
+      ? this.questions.current.binding
+      : undefined) ?? this.#questionBindings.get(action.messageId)
+    if (!binding || !binding.cardNonce || !binding.accountScope || !binding.operatorUid || !binding.actionIds || !binding.expiresAt) {
+      return false
+    }
+    const account = this.#getAccount()
+    const botConfig = this.#getBotConfig()
+    const resolved = resolveCardAction(
+      rawEvent,
+      {
+        accountScope: binding.accountScope,
+        spaceId: binding.spaceId ?? null,
+        messageId: binding.messageId,
+        route: {
+          channel_id: binding.route.channel_id,
+          channel_type: binding.route.channel_type as ChannelType,
+        },
+        operatorUid: binding.operatorUid,
+        cardNonce: binding.cardNonce,
+        actionIds: binding.actionIds,
+        choice: binding.choice ?? null,
+        ...(binding.inputSpecs ? { inputSpecs: binding.inputSpecs as unknown as readonly InteractiveInputSpec[] } : {}),
+        ...(binding.inputLimits ? { inputLimits: binding.inputLimits } : {}),
+        expiresAt: binding.expiresAt,
+        ...(binding.questionKey ? { questionKey: binding.questionKey } : {}),
+        ...(binding.questionTitle ? { questionTitle: binding.questionTitle } : {}),
+      } satisfies InteractiveCardBinding,
+      {
+        accountScope: JSON.stringify([this.#getApiBase().replace(/\/+$/, ''), account.spaceId, account.botUid]),
+        botKind: account.botKind,
+        spaceId: account.spaceId,
+      },
+      this.#now(),
+      { reportInvalidInputs: true },
+    )
+    if (!resolved) return false
+    if (!permitsRoute({ ...botConfig, botKind: botConfig.botKind ?? account.botKind }, resolved.operatorUid, resolved.route.channel_type, resolved.route.channel_id)) {
+      return false
+    }
+
+    const pending = this.questions.match({
+      sender: resolved.operatorUid,
+      channelId: resolved.route.channel_id,
+      channelType: resolved.route.channel_type,
+    })
+    if (binding.questionKey && pending?.key === binding.questionKey) {
+      if (resolved.invalidInputs) {
+        await this.questions.rejectCard(pending)
+        return true
+      }
+      return this.questions.card(pending, binding.questionKey, resolved.selection, {
+        actionId: resolved.actionId,
+        values: resolved.values,
+      })
+    }
+
+    if (binding.questionKey) {
+      await this.questions.closeCard(binding, '这次提问的等待已结束，答案未提交。请重新发起提问。', signal)
+    }
+    return false
+  }
+
+  async closeInterruptedCards(signal: AbortSignal): Promise<void> {
+    await this.questions.closeInterrupted(signal)
   }
 
   /**
@@ -978,6 +1159,7 @@ export class TurnRunner {
                 questions.map((q) => ({
                   id: q.id,
                   question: q.question,
+                  ...(q.intent !== undefined ? { intent: q.intent } : {}),
                   ...(q.header ? { header: q.header } : {}),
                   ...(q.detail ? { detail: q.detail } : {}),
                   ...(q.multiSelect !== undefined ? { multiSelect: q.multiSelect } : {}),
@@ -990,6 +1172,8 @@ export class TurnRunner {
                   channel_type: job.channel_type,
                 },
                 qSignal,
+                () => {},
+                () => !combinedSignal.aborted,
               )
               return {
                 answers: answer.answers.map((a) => ({

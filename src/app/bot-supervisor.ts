@@ -507,6 +507,18 @@ export class BotSupervisor implements OctoAppController {
       ),
       transport: () => (runtimeRef.current?.entry.account ?? entry.account).transport,
       onEnqueued: () => scheduler.wake(),
+      onCardEvent: async (event) => {
+        await runtimeRef.current?.turnRunner.handleCardEvent(event)
+      },
+      onMessageIntercept: (admitted) => {
+        const rt = runtimeRef.current
+        if (!rt) return false
+        if (admitted.command === 'stop') {
+          rt.turnRunner.stopRoute(admitted.channelType, admitted.channelId)
+          return true
+        }
+        return rt.turnRunner.tryAnswerQuestionText(admitted)
+      },
       now: this.#now,
     })
 
@@ -608,6 +620,9 @@ export class BotSupervisor implements OctoAppController {
           if (!admitted) return
           if (admitted.command === 'stop') {
             runtime.turnRunner.stopRoute(admitted.channelType, admitted.channelId)
+            return
+          }
+          if (runtime.turnRunner.tryAnswerQuestionText(admitted)) {
             return
           }
           const added = store.addJob(

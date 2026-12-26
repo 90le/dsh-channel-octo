@@ -863,4 +863,71 @@ describe('ApprovalAdapter & QuestionBridge (no deferred forms)', () => {
       rmSync(outsideDir, { recursive: true, force: true })
     }
   })
+
+  it('QuestionBridge sends hybrid choice+custom card, handles skip, and locks approval cards', async () => {
+    const sentCards = []
+    const receipts = []
+    const bridge = new QuestionBridge({
+      api: {
+        send: async () => {},
+        editProgress: async (_route, _mid, frame) => {
+          receipts.push(frame)
+        },
+      },
+      sendCard: async (route, card) => {
+        sentCards.push({ route, card })
+        return { binding: { messageId: `m_${sentCards.length}`, route: { channel_id: route.channel_id, channel_type: route.channel_type } } }
+      },
+      store: {
+        bindCard() {},
+        finishQuestionCard() {},
+        questionFeedbackSent() {},
+        unfinishedQuestionCards: () => [],
+      },
+    })
+
+    // 1. Hybrid question: choice + optional custom text + skip button
+    const ask1 = bridge.ask(
+      [{ id: 'q1', question: '写入方案?', options: [{ label: '按草案' }, { label: '只改公告' }] }],
+      { sender: 'u1', session_id: 's1', channel_id: 'g1', channel_type: 2 },
+      new AbortController().signal,
+    )
+    await new Promise((r) => setTimeout(r, 10))
+    assert.equal(sentCards[0].card.inputs.length, 2)
+    assert.equal(sentCards[0].card.inputs[0].kind, 'choice')
+    assert.equal(sentCards[0].card.inputs[1].kind, 'text')
+    assert.deepEqual(sentCards[0].card.actions.map((a) => a.id), ['answer', 'skip'])
+    const act1 = bridge.match({ sender: 'u1', channelId: 'g1', channelType: 2 })
+    assert.equal(bridge.card(act1, act1.key, 'q1', { actionId: 'answer', values: { selection: 'q1', custom: '加一条置顶' } }), true)
+    assert.deepEqual(await ask1, { answers: [{ id: 'q1', selected: ['按草案'], custom: '加一条置顶' }] })
+    assert.ok(receipts[0].title.includes('提问回执'))
+
+    // 2. Skip button works for normal questions
+    const ask2 = bridge.ask(
+      [{ id: 'q2', question: '是否继续?', options: [{ label: '是' }, { label: '否' }] }],
+      { sender: 'u1', session_id: 's1', channel_id: 'g1', channel_type: 2 },
+      new AbortController().signal,
+    )
+    await new Promise((r) => setTimeout(r, 10))
+    const act2 = bridge.match({ sender: 'u1', channelId: 'g1', channelType: 2 })
+    assert.equal(bridge.card(act2, act2.key, undefined, { actionId: 'skip', values: {} }), true)
+    assert.deepEqual(await ask2, { answers: [{ id: 'q2', selected: [] }] })
+
+    // 3. Strict approval card: NO custom text input, NO skip button, refuses skip/custom
+    const ask3 = bridge.ask(
+      [{ id: 'a1', intent: 'approval', question: '允许执行?', detail: 'read README.md', options: [{ label: '仅批准这一次' }, { label: '拒绝这次操作' }] }],
+      { sender: 'u1', session_id: 's1', channel_id: 'g1', channel_type: 2 },
+      new AbortController().signal,
+    )
+    await new Promise((r) => setTimeout(r, 10))
+    assert.equal(sentCards[2].card.inputs, undefined)
+    assert.equal(sentCards[2].card.choice.required, true)
+    assert.deepEqual(sentCards[2].card.actions.map((a) => a.id), ['answer'])
+    const act3 = bridge.match({ sender: 'u1', channelId: 'g1', channelType: 2 })
+    assert.equal(bridge.card(act3, act3.key, undefined, { actionId: 'skip', values: {} }), false)
+    assert.equal(bridge.card(act3, act3.key, 'q1', { actionId: 'answer', values: { selection: 'q1', custom: 'hack' } }), false)
+    assert.equal(bridge.card(act3, act3.key, 'q1', { actionId: 'answer', values: { selection: 'q1' } }), true)
+    assert.deepEqual(await ask3, { answers: [{ id: 'a1', selected: ['仅批准这一次'] }] })
+    assert.ok(receipts[2].title.includes('审批回执'))
+  })
 })

@@ -1676,4 +1676,121 @@ describe('v3 app services integration', () => {
     store.close()
     reg.close()
   })
+
+  it('TurnRunner answers in-flight interactive question via both card_action callback and direct text reply', async () => {
+    const dir = makeTempDir()
+    const reg = new RegistryDb(join(dir, 'registry.sqlite'))
+    const vault = makeMemoryVault()
+    const { fetchImpl } = makeFakeFetch()
+    const ctx = makeMockCtx(dir, { services: { credentials: vault } })
+    const registry = new AccountRegistryService({ registry: reg, ctx, credentials: vault, fetchImpl, defaultCwd: dir })
+    const entry = await registry.createAccount({
+      revision: registry.accountRevision(),
+      account: { label: 'Card Bot', token: 'bf_card_cb_12345', cwd: dir, permission: 'workspace-write', toolScope: 'owner' },
+    })
+    const store = new RuntimeDb(join(dir, 'runtime.sqlite'), entry.account.botUid)
+    const api = new OctoClient({ apiBase: 'https://im.deepminer.com.cn/api', token: 'bf_card_cb_12345', fetchImpl })
+
+    const sentFrames = []
+    api.cardProfile = async () => ({
+      enabled: true,
+      card_version: '1.5',
+      profiles: ['octo/v1', 'octo/interaction-v1'],
+      config: { card_enabled: true, display_enabled: true, interaction_enabled: true },
+      elements: ['TextBlock'],
+      inputs: ['Input.ChoiceSet', 'Input.Text'],
+      limits: { max_nodes: 20, max_payload_bytes: 12000, max_inputs_bytes: 8000 },
+    })
+    api.progressCard = async (_route, frame) => {
+      sentFrames.push(frame)
+      return String(1000 + sentFrames.length)
+    }
+    api.editProgress = async () => {}
+
+    const channelApi = new ChannelApi({
+      request: (p, b, s, o) => api.requestRaw(p, b, s, o),
+      config: { botUid: entry.account.botUid, spaceId: entry.account.spaceId, botKind: 'user', ownerUid: 'owner_1' },
+    })
+    const answersCaptured = []
+    let opened = 0
+    let closed = 0
+    const runner = new TurnRunner({
+      accountId: entry.account.id,
+      getAccount: () => entry.account,
+      getBotConfig: () => ({
+        botUid: entry.account.botUid,
+        spaceId: entry.account.spaceId,
+        botKind: 'user',
+        ownerUid: 'owner_1',
+        transport: 'websocket',
+        senderPolicy: 'octo',
+        channelPolicy: 'joined',
+        mentionPolicy: 'octo',
+        allowFiles: true,
+        dmCommands: 'safe',
+        groupCommands: 'safe',
+        allowed: new Set(),
+        groups: new Set(),
+        threads: new Set(),
+      }),
+      getApiBase: () => 'https://im.deepminer.com.cn/api',
+      getToken: () => 'bf_card_cb_12345',
+      store,
+      api,
+      channelApi,
+      onCardOpened: () => { opened += 1 },
+      onCardClosed: () => { closed += 1 },
+      dsh: {
+        run: async (_s, _t, onCreated, sig, _r, _st, _to, _tools, extras) => {
+          await onCreated()
+          const res = await extras.onQuestion(
+            [{ id: 'q1', question: '写入方案?', options: [{ label: '按草案' }, { label: '只改公告' }] }],
+            sig,
+          )
+          answersCaptured.push(res.answers[0])
+          return '已按选择完成'
+        },
+        compactSession: async () => ({ ok: true }),
+      },
+      telemetry: new AccountTelemetry(),
+    })
+
+    // 1. Answer via interactive card_action callback
+    const job1 = store.addJob('m_card1', { messageId: 'm_card1', sender: 'owner_1', text: 'modify rules', channelType: 1, channelId: 'owner_1', ambient: false }, 1000)
+    const run1 = runner.execute(store.getJob(job1.seq), new AbortController().signal)
+    await new Promise((r) => setTimeout(r, 40))
+    const qFrame = sentFrames.find((f) => f.profile === 'octo/interaction-v1')
+    assert.ok(qFrame, 'must send interactive question card')
+    const nonce = qFrame.card.actions[0].data.dsh_card_nonce
+    const msgId = runner.questions.current.binding.messageId
+    const handled = await runner.handleCardEvent({
+      event_id: '777',
+      event_type: 'card_action',
+      event_data: {
+        message_id: msgId,
+        channel_id: 'owner_1',
+        channel_type: 1,
+        action_id: 'answer',
+        operator_uid: 'owner_1',
+        space_id: entry.account.spaceId,
+        inputs: { selection: 'q1', custom: '再加置顶' },
+        data: { dsh_card_nonce: nonce },
+      },
+    })
+    assert.equal(handled, true)
+    await run1
+    assert.deepEqual(answersCaptured[0], { id: 'q1', selected: ['按草案'], custom: '再加置顶' })
+
+    // 2. Answer via plain-text reply interception (does NOT enqueue a second job)
+    const job2 = store.addJob('m_card2', { messageId: 'm_card2', sender: 'owner_1', text: 'modify rules 2', channelType: 1, channelId: 'owner_1', ambient: false }, 2000)
+    const run2 = runner.execute(store.getJob(job2.seq), new AbortController().signal)
+    await new Promise((r) => setTimeout(r, 40))
+    assert.equal(runner.tryAnswerQuestionText({ sender: 'owner_1', channelId: 'owner_1', channelType: 1, text: '2' }), true)
+    await run2
+    assert.deepEqual(answersCaptured[1], { id: 'q1', selected: ['只改公告'] })
+    assert.ok(opened >= 2 && closed >= 2)
+
+    store.close()
+    reg.close()
+  })
 })

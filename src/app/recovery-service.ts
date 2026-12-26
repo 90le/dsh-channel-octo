@@ -6,7 +6,8 @@
  *   Timer is armed ONLY when open cards > 0 or pending recovery work exists.
  */
 import type { TransportMode } from '../contracts/index.ts'
-import { admit, type OctoBotConfig, type OctoClient } from '../infra/octo/index.ts'
+import { decimalId } from '../core/index.ts'
+import { admit, type AdmittedMessage, type OctoBotConfig, type OctoClient } from '../infra/octo/index.ts'
 import type { RuntimeDb } from '../infra/sqlite/index.ts'
 
 export interface RecoveryServiceOptions {
@@ -16,6 +17,7 @@ export interface RecoveryServiceOptions {
   readonly transport: () => TransportMode
   readonly onEnqueued?: () => void
   readonly onCardEvent?: (event: unknown) => Promise<void> | void
+  readonly onMessageIntercept?: (admitted: AdmittedMessage) => boolean
   readonly pollIntervalMs?: number
   readonly now?: () => number
 }
@@ -34,6 +36,7 @@ export class RecoveryService {
   readonly #transport: () => TransportMode
   readonly #onEnqueued: (() => void) | undefined
   readonly #onCardEvent: ((event: unknown) => Promise<void> | void) | undefined
+  readonly #onMessageIntercept: ((admitted: AdmittedMessage) => boolean) | undefined
   readonly #pollIntervalMs: number
   readonly #now: () => number
 
@@ -52,6 +55,7 @@ export class RecoveryService {
     this.#transport = options.transport
     this.#onEnqueued = options.onEnqueued
     this.#onCardEvent = options.onCardEvent
+    this.#onMessageIntercept = options.onMessageIntercept
     this.#pollIntervalMs = Math.max(50, options.pollIntervalMs ?? 1_000)
     this.#now = options.now ?? Date.now
     this.#eventCursor = this.#store.eventRecovery().bootstrapCursor || '0'
@@ -162,7 +166,7 @@ export class RecoveryService {
         for (const event of events) {
           if (signal?.aborted) break
           const obj = event && typeof event === 'object' ? (event as Record<string, unknown>) : null
-          const eventId = obj && typeof obj['event_id'] === 'string' ? obj['event_id'] : undefined
+          const eventId = decimalId(obj?.['event_id'])
           if (eventId) this.#eventCursor = eventId
 
           if (obj && obj['event_type'] !== undefined) {
@@ -180,6 +184,15 @@ export class RecoveryService {
 
           const admitted = admit(event, botConfig)
           if (admitted && eventId) {
+            if (this.#onMessageIntercept?.(admitted)) {
+              try {
+                await this.#api.ack(eventId, signal)
+                ackedEvents += 1
+              } catch {
+                // Retry ACK on next active poll.
+              }
+              continue
+            }
             const added = this.#store.addJob(
               eventId,
               {

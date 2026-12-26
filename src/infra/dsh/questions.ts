@@ -57,6 +57,15 @@ export interface QuestionCardBinding {
   readonly questionKey?: string
   readonly questionTitle?: string
   readonly questionSummary?: string
+  readonly accountScope?: string
+  readonly spaceId?: string | null
+  readonly operatorUid?: string
+  readonly cardNonce?: string
+  readonly actionIds?: readonly string[]
+  readonly choice?: { readonly id: string; readonly values: readonly string[]; readonly multi?: boolean; readonly required?: boolean } | null
+  readonly inputSpecs?: readonly Record<string, unknown>[]
+  readonly inputLimits?: { readonly max_input_text_bytes: number; readonly max_inputs_bytes: number }
+  readonly expiresAt?: number
 }
 
 export interface QuestionBridgeApi {
@@ -250,7 +259,10 @@ export class QuestionBridge {
     this.#store.finishQuestionCard(binding.messageId, summary)
     if (signal?.aborted) return
     try {
-      const title = binding.questionTitle?.replace('等待你的回答', '提问回执') ?? '提问回执'
+      const title = binding.questionTitle
+        ?.replace('等待你的回答', '提问回执')
+        .replace('等待你的批准', '审批回执')
+        .replace('等待你审批方案', '方案审批回执') ?? '提问回执'
       if (typeof this.#api.editProgress !== 'function') throw new Error('edit_unavailable')
       await this.#api.editProgress(binding.route, binding.messageId, { title, text: summary }, undefined, false, signal ?? new AbortController().signal)
       this.#store.questionFeedbackSent(binding.messageId)
@@ -380,26 +392,43 @@ export class QuestionBridge {
           ) {
             try {
               const choices = options.map((row: QuestionOption, i: number) => ({ title: row.label, value: `q${i + 1}` }))
-              const fields =
-                options.length === 0
-                  ? { inputs: [{ kind: 'text', id: 'response', label: '输入答案', required: true }] }
-                  : question.multiSelect
-                    ? {
-                        inputs: [
-                          {
-                            kind: 'choice',
-                            id: 'selection',
-                            label: '选择一个或多个选项',
-                            multi: true,
-                            required: true,
-                            options: choices,
-                          },
-                        ],
-                      }
-                    : { choice: { id: 'selection', label: '选择一个选项', options: choices } }
+              const isApproval = intent?.kind === 'approval'
+              const isPlanReview = intent?.kind === 'plan-review'
+              const fields = isApproval
+                ? { choice: { id: 'selection', label: '请选择审批决定', options: choices, required: true } }
+                : options.length === 0
+                  ? {
+                      inputs: [
+                        { kind: 'text', id: 'response', label: '输入你的回答', placeholder: '请在此输入…', required: true },
+                      ],
+                    }
+                  : {
+                      inputs: [
+                        {
+                          kind: 'choice',
+                          id: 'selection',
+                          label: question.multiSelect ? '选择一个或多个选项' : '选择一个选项',
+                          multi: Boolean(question.multiSelect),
+                          required: false,
+                          options: choices,
+                        },
+                        {
+                          kind: 'text',
+                          id: 'custom',
+                          label: '或自定义输入 / 补充说明（可选）',
+                          placeholder: '直接输入你的想法、自定义文案或补充要求…',
+                          required: false,
+                        },
+                      ],
+                    }
+              const actions = isApproval
+                ? [{ id: 'answer', label: '确认审批' }]
+                : isPlanReview
+                  ? [{ id: 'answer', label: '提交确认' }]
+                  : [{ id: 'answer', label: '提交回答' }, { id: 'skip', label: '跳过' }]
               const result = await this.#sendCard(
                 { ...route, operatorUid: active.sender },
-                { title, text, actions: [{ id: 'answer', label: '提交回答' }], ...fields },
+                { title, text, actions, ...fields },
                 batchSignal,
                 authorize,
               )
@@ -488,18 +517,69 @@ export class QuestionBridge {
   }
 
   card(current: ActiveQuestion | undefined, key: string, choice?: string, action?: QuestionCardAction): boolean {
-    if (current?.key === key && action?.values) {
-      const responseText = action.values['response']
-      if (typeof responseText === 'string') return this.text(current, responseText)
-      const selection = action.values['selection']
-      if (
-        Array.isArray(selection) &&
-        selection.every((v): v is string => typeof v === 'string' && /^q\d{1,2}$/u.test(v))
-      ) {
-        return this.text(current, selection.map((v) => v.slice(1)).join(','))
-      }
+    if (!current || current.key !== key || !current.ready || this.current !== current) return false
+    const intent = normalizeIntent(current.question.intent)
+    const isApproval = intent?.kind === 'approval'
+
+    // Skip button on non-approval questions resolves with empty selection.
+    if (action?.actionId === 'skip') {
+      if (isApproval) return false
+      return this.text(current, '跳过')
     }
-    if (!current || current.key !== key || !choice || !/^q\d{1,2}$/u.test(choice)) return false
+
+    const options = current.question.options ?? []
+    const labelFor = (code: string): string | undefined => {
+      if (!/^q\d{1,2}$/u.test(code)) return undefined
+      return options[Number(code.slice(1)) - 1]?.label
+    }
+
+    if (action?.values && typeof action.values === 'object') {
+      if (isApproval && (action.values['custom'] !== undefined || action.values['response'] !== undefined)) {
+        return false
+      }
+      const responseText = action.values['response']
+      if (typeof responseText === 'string' && responseText.trim()) {
+        if (isApproval) return false
+        return this.text(current, responseText)
+      }
+
+      const rawSel = action.values['selection']
+      const rawCustom = !isApproval && typeof action.values['custom'] === 'string'
+        ? cut(action.values['custom'], 1500)
+        : ''
+      const selectedCodes = Array.isArray(rawSel)
+        ? rawSel.filter((v): v is string => typeof v === 'string' && /^q\d{1,2}$/u.test(v))
+        : typeof rawSel === 'string' && /^q\d{1,2}$/u.test(rawSel)
+          ? [rawSel]
+          : choice && /^q\d{1,2}$/u.test(choice)
+            ? [choice]
+            : []
+      const selectedLabels = [...new Set(selectedCodes.map(labelFor).filter((l): l is string => l !== undefined))]
+
+      if (selectedLabels.length > 0 || rawCustom) {
+        if (isApproval && (rawCustom || selectedLabels.length !== 1)) return false
+        current.ready = false
+        const answer: UserQuestionAnswer = {
+          id: current.question.id,
+          selected: selectedLabels,
+          ...(rawCustom ? { custom: rawCustom } : {}),
+        }
+        const parts: string[] = []
+        if (selectedLabels.length > 0) parts.push(`已选择：${selectedLabels.join('、')}`)
+        if (rawCustom) parts.push('自定义补充已记录。')
+        current.summary =
+          `已收到第 ${current.index + 1}/${current.total} 题的答案。` +
+          (current.index + 1 < current.total ? '请继续回答下一张提问卡。' : '答案已提交，正在继续处理。') +
+          '\n' +
+          parts.join(' ')
+        if (current.binding) this.#store.finishQuestionCard(current.binding.messageId, current.summary)
+        current.resolve(answer)
+        return true
+      }
+      return false
+    }
+
+    if (!choice || !/^q\d{1,2}$/u.test(choice)) return false
     return this.text(current, choice.slice(1))
   }
 }

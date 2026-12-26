@@ -19,6 +19,7 @@ import {
   budgetCardBytes,
   budgetContext,
   buildAdaptiveCard,
+  buildReceiptCardFrame,
   buildRichTextPayload,
   buildTurnSnapshot,
   canRequeueJob,
@@ -27,6 +28,7 @@ import {
   clampToolScope,
   composeRichMediaPlan,
   conversationKey,
+  createInteractiveCard,
   decimalId,
   deepFreeze,
   escapeCardMarkdown,
@@ -37,6 +39,7 @@ import {
   isWafBlockSignal,
   normalizeDisplayCard,
   normalizeImControls,
+  parseCardAction,
   parseRouteKey,
   parseSafeCommand,
   permitsRoute,
@@ -44,10 +47,12 @@ import {
   redactSecrets,
   renderDisplayCard,
   renderProgressFrame,
+  resolveCardAction,
   resolveCardMode,
   resolveChannelConfig,
   routeKey,
   ruleScope,
+  supportsInteractiveProfile,
   textSegments,
   unwrapOctoCardReply,
   utf8ByteLength,
@@ -447,4 +452,76 @@ test('unwrapOctoCardReply: unwraps accidental bare/fenced card JSON and leaves n
   const otherJson = unwrapOctoCardReply('{"id":123,"name":"api-response","text":"keep"}')
   assert.equal(otherJson.unwrapped, false)
   assert.equal(otherJson.text, '{"id":123,"name":"api-response","text":"keep"}')
+})
+
+test('interactive cards: hybrid choice+custom, strict approval, profile check, parseCardAction & resolveCardAction', () => {
+  const { payload, nonce } = createInteractiveCard({
+    title: '等待你的回答',
+    text: '请选择方案或补充说明',
+    actions: [{ id: 'answer', label: '提交回答' }, { id: 'skip', label: '跳过' }],
+    inputs: [
+      { kind: 'choice', id: 'selection', label: '选择一个或多个', multi: true, required: false, options: [{ title: '按草案', value: 'q1' }, { title: '只改公告', value: 'q2' }] },
+      { kind: 'text', id: 'custom', label: '或自定义输入', placeholder: '输入补充说明…', required: false },
+    ],
+  })
+  assert.equal(payload.profile, 'octo/interaction-v1')
+  assert.equal(payload.card.body.filter((n) => n.type.startsWith('Input.')).length, 2)
+  assert.equal(payload.card.actions[0].data.dsh_card_nonce, nonce)
+
+  const validProfile = {
+    enabled: true,
+    card_version: '1.5',
+    profiles: ['octo/v1', 'octo/interaction-v1'],
+    config: { card_enabled: true, display_enabled: true, interaction_enabled: true },
+    elements: ['TextBlock'],
+    inputs: ['Input.ChoiceSet', 'Input.Text'],
+    limits: { max_nodes: 20, max_payload_bytes: 12000, max_inputs_bytes: 8000 },
+  }
+  assert.equal(supportsInteractiveProfile(validProfile, payload), true)
+  assert.equal(supportsInteractiveProfile({ ...validProfile, inputs: ['Input.ChoiceSet'] }, payload), false)
+  assert.equal(supportsInteractiveProfile({ ...validProfile, config: { card_enabled: true, display_enabled: true, interaction_enabled: false } }, payload), false)
+
+  const accountScope = JSON.stringify(['https://im.deepminer.com.cn/api', 'sp_1', 'bf_bot_1'])
+  const binding = {
+    accountScope,
+    spaceId: 'sp_1',
+    messageId: '999',
+    route: { channel_id: 'u1', channel_type: 1 },
+    operatorUid: 'u1',
+    cardNonce: nonce,
+    actionIds: ['answer', 'skip'],
+    choice: null,
+    inputSpecs: [
+      { kind: 'choice', id: 'selection', label: 'pick', multi: true, required: false, options: [{ title: '按草案', value: 'q1' }, { title: '只改公告', value: 'q2' }] },
+      { kind: 'text', id: 'custom', label: 'custom', required: false },
+    ],
+    expiresAt: 10_000,
+  }
+  const ev = {
+    event_id: '555',
+    event_type: 'card_action',
+    event_data: {
+      message_id: '999',
+      channel_id: 'u1',
+      channel_type: 1,
+      action_id: 'answer',
+      operator_uid: 'u1',
+      space_id: 'sp_1',
+      inputs: { selection: 'q1,q2', custom: '追加一条规则' },
+      data: { dsh_card_nonce: nonce },
+    },
+  }
+  assert.ok(parseCardAction(ev))
+  const resolved = resolveCardAction(ev, binding, { accountScope, botKind: 'user', spaceId: 'sp_1' }, 5_000)
+  assert.deepEqual(resolved?.values, { selection: ['q1', 'q2'], custom: '追加一条规则' })
+  // Wrong nonce, expired, wrong operator all fail closed
+  assert.equal(resolveCardAction({ ...ev, event_data: { ...ev.event_data, data: { dsh_card_nonce: '0'.repeat(32) } } }, binding, { accountScope, botKind: 'user', spaceId: 'sp_1' }, 5_000), null)
+  assert.equal(resolveCardAction(ev, binding, { accountScope, botKind: 'user', spaceId: 'sp_1' }, 10_001), null)
+  assert.equal(resolveCardAction({ ...ev, event_data: { ...ev.event_data, operator_uid: 'u2', channel_id: 'u2' } }, binding, { accountScope, botKind: 'user', spaceId: 'sp_1' }, 5_000), null)
+
+  // Receipt frame is a valid octo/v1 AdaptiveCard
+  const receipt = buildReceiptCardFrame('提问回执', '已收到你的选择')
+  assert.equal(receipt.profile, 'octo/v1')
+  assert.equal(receipt.card.type, 'AdaptiveCard')
+  assert.ok(receipt.plain.includes('提问回执'))
 })
