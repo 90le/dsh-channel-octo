@@ -84,6 +84,17 @@ export function routeKey(channelType: ChannelType, channelId: string): string {
 
 export function parseRouteKey(key: string): { channelType: ChannelType; channelId: string } | undefined {
   if (typeof key !== 'string') return undefined
+  // The persisted conversation key is a tuple, while scheduler and older
+  // backfill rows use type:address. Never expose the optional session scope.
+  if (key.startsWith('[')) {
+    let tuple: unknown
+    try { tuple = JSON.parse(key) } catch { return undefined }
+    if (!Array.isArray(tuple) || (tuple.length !== 2 && tuple.length !== 3)) return undefined
+    if (tuple.length === 3 && typeof tuple[2] !== 'string') return undefined
+    const [channelType, channelId] = tuple
+    if (!isValidChannelType(channelType) || !isValidChannelId(channelId)) return undefined
+    return { channelType, channelId }
+  }
   const idx = key.indexOf(':')
   if (idx <= 0) return undefined
   const typeNum = Number(key.slice(0, idx))
@@ -93,7 +104,9 @@ export function parseRouteKey(key: string): { channelType: ChannelType; channelI
 }
 
 export function conversationKey(channelType: ChannelType, channelId: string, scope?: string): string {
-  if (channelType === 1 && !scope) return channelId
+  // A UID can contain a colon. Escape route-shaped UIDs to avoid accidentally
+  // resuming a group session stored under a legacy backfill key.
+  if (channelType === 1 && !scope && !parseRouteKey(channelId)) return channelId
   return scope === undefined
     ? JSON.stringify([channelType, channelId])
     : JSON.stringify([channelType, channelId, scope])

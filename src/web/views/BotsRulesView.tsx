@@ -87,7 +87,10 @@ const SCENE_TEMPLATES: ReadonlyArray<{
   },
 ]
 
+export type RulePanel = 'manage' | 'people' | 'behavior' | 'channels'
 export interface BotsRulesViewProps {
+  readonly onDirty?: (value:boolean)=>void
+  readonly panel?: RulePanel
   readonly t: Translator
   readonly api: ApiClient
   readonly accounts: readonly AccountSummary[]
@@ -102,6 +105,8 @@ export interface BotsRulesViewProps {
 }
 
 export function BotsRulesView({
+  panel,
+  onDirty,
   t,
   api,
   accounts,
@@ -131,6 +136,9 @@ export function BotsRulesView({
   const [autoTranscribeVoice, setAutoTranscribeVoice] = useState(false)
   const [allowedGroupsText, setAllowedGroupsText] = useState('')
   const [allowedThreadsText, setAllowedThreadsText] = useState('')
+  const [editing,setEditing]=useState(false)
+  const [baseRevision,setBaseRevision]=useState(revision)
+  const mark=(value:boolean)=>{setEditing(value);onDirty?.(value)}
   const [rulesNotice, setRulesNotice] = useState<{ tone: 'good' | 'bad'; text: string } | null>(null)
 
   // Overrides state
@@ -165,6 +173,8 @@ export function BotsRulesView({
   }
 
   useEffect(() => {
+    if(editing)return
+    setBaseRevision(revision)
     syncRulesFromAccount(activeAccount)
     setRulesNotice(null)
     setSelectedChannel(null)
@@ -175,7 +185,7 @@ export function BotsRulesView({
   const overridesQuery = useQuery(
     (signal) => api.fetchOverrides(activeAccount!.id, signal),
     [activeAccount?.id],
-    { enabled: Boolean(activeAccount) },
+    { enabled: Boolean(activeAccount) && (!panel || panel === 'channels' || panel === 'people') },
   )
 
   const rosterAction = useMutation(async (fn: (signal: AbortSignal) => Promise<void>, signal) => {
@@ -187,18 +197,19 @@ export function BotsRulesView({
     const concurrency = Math.max(1, Math.min(8, Math.round(maxConcurrentTurns)))
     const timeoutMs = joinTimeout(timeoutAmount, timeoutUnit)
     await api.saveAccountRules(activeAccount.id, {
-      revision,
+      revision:baseRevision,
       settings: {
+        ...(panel !== 'behavior' && {
         channelPolicy,
         mentionPolicy: activeAccount.config?.transport === 'websocket' ? mentionPolicy : 'required',
         threadRuleMode,
-        progress,
-        progressDetail,
-        timeoutMs,
-        maxConcurrentTurns: concurrency,
-        autoTranscribeVoice,
         allowedGroupIds: parseLines(allowedGroupsText),
         allowedThreadIds: parseLines(allowedThreadsText),
+        }),
+        ...(panel !== 'people' && {
+          progress, progressDetail, timeoutMs, maxConcurrentTurns: concurrency,
+          ...(activeAccount.botKind === 'user' && activeAccount.allowFiles ? { autoTranscribeVoice } : {}),
+        }),
       },
     }, signal)
   })
@@ -240,6 +251,8 @@ export function BotsRulesView({
   }
 
   const handleSelectChannel = (ch: ChannelSummary) => {
+    if(editing&&!window.confirm(t('discardDraft')))return
+    mark(false)
     setSelectedChannel(ch)
     loadOverrideDraft(ch.channelId)
   }
@@ -252,6 +265,7 @@ export function BotsRulesView({
     }
     try {
       await saveRulesMutation.mutate()
+      mark(false)
       await onRefresh()
       setRulesNotice({ tone: 'good', text: t('rulesSaved') })
     } catch (err) {
@@ -286,6 +300,7 @@ export function BotsRulesView({
     if (ovAutoTranscribe !== 'inherit') patch.autoTranscribeVoice = ovAutoTranscribe === 'on'
     try {
       await saveOverrideMutation.mutate({ channelId: selectedChannel.channelId, override: patch })
+      mark(false)
       overridesQuery.reload()
       setOvNotice({ tone: 'good', text: t('overridesSaved') })
       if (addAnother) {
@@ -345,8 +360,8 @@ export function BotsRulesView({
   }, [modelChoices, ovProvider, ovModel, activeAccount?.provider, activeAccount?.model])
 
   return (
-    <div className="dsho-v3-view">
-      {/* Bot roster */}
+    <div className="dsho-v3-view" onChangeCapture={e=>{if(panel!=='manage'&&(e.target as HTMLInputElement).type!=='search')mark(true)}} onClickCapture={e=>{if((e.target as HTMLElement).closest('[role=radio],.dsho-v3-choice'))mark(true)}}>
+      {(!panel || panel === 'manage') && (
       <section className="dsho-v3-card">
         <SectionHeader
           title={t('botsTitle')}
@@ -371,7 +386,7 @@ export function BotsRulesView({
             )}
           />
         ) : (
-          <div className="dsho-v3-grid-2">
+          <div className={panel==='manage'?'dsho-v3-stack':'dsho-v3-grid-2'}>
             {accounts.map((acc) => {
               const selected = acc.id === activeAccount?.id
               const isApp = acc.botKind === 'app'
@@ -481,18 +496,18 @@ export function BotsRulesView({
             })}
           </div>
         )}
-      </section>
+      </section>)}
 
       {/* Default rules editor */}
-      {activeAccount?.config && (
+      {activeAccount?.config && (!panel || panel === 'people' || panel === 'behavior') && (
         <section className="dsho-v3-card">
           <SectionHeader
-            title={`${t('rulesTitle')} · ${activeAccount.label}`}
-            subtitle={t('rulesSub')}
+            title={panel === 'behavior' ? t('advancedRules') : panel === 'people' ? t('teamRules') : `${t('rulesTitle')} · ${activeAccount.label}`}
+            subtitle={panel ? undefined : t('rulesSub')}
             actions={
               canManage && (
                 <>
-                  <Button size="sm" variant="ghost" onClick={() => syncRulesFromAccount(activeAccount)}>
+                  <Button size="sm" variant="ghost" onClick={() => {mark(false);setBaseRevision(revision);syncRulesFromAccount(activeAccount)}}>
                     {t('reset')}
                   </Button>
                   <Button size="sm" variant="primary" onClick={handleSaveRules} disabled={saveRulesMutation.pending}>
@@ -504,7 +519,7 @@ export function BotsRulesView({
           />
           {rulesNotice && <Notice tone={rulesNotice.tone}>{rulesNotice.text}</Notice>}
 
-          {activeAccount.botKind === 'app' ? (
+          {panel === 'behavior' ? null : activeAccount.botKind === 'app' ? (
             <Notice tone="info">{t('rulesAppBotOnly')}</Notice>
           ) : (
             <div className="dsho-v3-stack">
@@ -519,7 +534,21 @@ export function BotsRulesView({
                 ]}
               />
 
-              {channelPolicy === 'allowlist' && (
+              {channelPolicy === 'allowlist' && (<>
+                <details className="dsho-v3-card-soft">
+                  <summary>{t('syncGroups')}</summary>
+                  {ovNotice && <Notice tone={ovNotice.tone}>{ovNotice.text}</Notice>}
+                  <ChannelPicker t={t} channels={mergedChannels.filter(ch=>ch.channelType!==1)}
+                    selectedId="" botKind={activeAccount.botKind}
+                    allowedFilters={['all','group','topic']} onFetchLive={handleFetchLive}
+                    fetching={fetchLiveMutation.pending} onSelect={ch=>{
+                      if(!canManage || ch.channelType===1)return
+                      mark(true)
+                      const update=ch.channelType===2?setAllowedGroupsText:setAllowedThreadsText
+                      update(raw=>[...new Set([...parseLines(raw),ch.channelId])].join('\n'))
+                    }}/>
+                  <small>{t('addSelected')}</small>
+                </details>
                 <div className="dsho-v3-grid-2">
                   <Field label={t('rulesAllowedGroups')} htmlFor="dsho-rule-groups">
                     <textarea
@@ -539,7 +568,7 @@ export function BotsRulesView({
                       onChange={(event) => setAllowedThreadsText(event.target.value)}
                     />
                   </Field>
-                </div>
+                </div></>
               )}
 
               <ChoiceCards
@@ -571,6 +600,7 @@ export function BotsRulesView({
             </div>
           )}
 
+          {panel !== 'people' && <>
           <ChoiceCards
             label={t('rulesProgress')}
             value={progress}
@@ -640,7 +670,7 @@ export function BotsRulesView({
               </div>
             </Field>
 
-            <div className="dsho-v3-field" style={{ justifyContent: 'center' }}>
+            {!panel && <div className="dsho-v3-field" style={{ justifyContent: 'center' }}>
               <label className="dsho-v3-checkbox">
                 <input
                   type="checkbox"
@@ -650,13 +680,13 @@ export function BotsRulesView({
                 />
                 {t('rulesAutoTranscribe')}
               </label>
-            </div>
-          </div>
+            </div>}
+          </div></>}
         </section>
       )}
 
       {/* Multi-group per-channel overrides */}
-      {activeAccount && activeAccount.botKind !== 'app' && (
+      {activeAccount && activeAccount.botKind !== 'app' && (!panel || panel === 'channels') && (
         <section className="dsho-v3-card">
           <SectionHeader
             title={`${t('overridesTitle')} · ${activeAccount.label}`}

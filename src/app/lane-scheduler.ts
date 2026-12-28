@@ -24,6 +24,7 @@ export interface ScheduledJob {
 }
 
 export interface LaneSchedulerStore {
+  nextScheduledJob?(busyRoutes: readonly [ChannelType, string][]): ScheduledJob | null
   nextDueJob(nowMs: number, busyRoutes: readonly [ChannelType, string][]): ScheduledJob | null
   nextScheduledAt(busyRoutes: readonly [ChannelType, string][]): number | null
 }
@@ -131,7 +132,11 @@ export class LaneScheduler {
    * Immediately wakes dispatch (<1ms, zero polling delay).
    * Call after persisting a new job, clearing a route block, or adjusting concurrency.
    */
-  enqueue(): void {
+  enqueue(channelType?: ChannelType, channelId?: string): void {
+    // Only a newly inserted job on this exact lane is known to be blocked.
+    // Completion always calls dispatch, and unrelated retry timers stay armed.
+    if (channelType !== undefined && channelId !== undefined
+      && this.#activeRoutes.has(routeKey(channelType, channelId))) return
     this.wake()
   }
 
@@ -180,8 +185,15 @@ export class LaneScheduler {
         while (!this.#stopped && this.#activeRoutes.size < this.#maxConcurrentTurns) {
           const busy = [...this.#activeRoutes.values()]
           this.#sqlQueries += 1
-          const job = this.#store.nextDueJob(this.#now(), busy)
+          const now = this.#now()
+          const job = this.#store.nextScheduledJob
+            ? this.#store.nextScheduledJob(busy)
+            : this.#store.nextDueJob(now, busy)
           if (!job) break
+          if (job.next_ms > now) {
+            this.#scheduleNext(job.next_ms)
+            break
+          }
 
           const channelId = job.channel_id ?? job.sender
           const key = routeKey(job.channel_type, channelId)
@@ -213,9 +225,8 @@ export class LaneScheduler {
         }
       } while (this.#wakePending && !this.#stopped)
 
-      // Only query next delayed retry timestamp if capacity exists.
-      // When no pending jobs exist, store.nextScheduledAt() returns null and ZERO timers are armed.
-      if (!this.#stopped && this.#activeRoutes.size < this.#maxConcurrentTurns) {
+      // Compatibility with stores that only return jobs already due.
+      if (!this.#store.nextScheduledJob && !this.#stopped && this.#activeRoutes.size < this.#maxConcurrentTurns) {
         const busy = [...this.#activeRoutes.values()]
         this.#sqlQueries += 1
         const nextAt = this.#store.nextScheduledAt(busy)

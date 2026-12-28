@@ -1,5 +1,5 @@
 /**
- * Pure Octo interactive card codec (`octo/interaction-v1`), profile validator,
+ * Pure Octo interactive card codec (octo/v2 and legacy interaction-v1), profile validator,
  * post-submission receipt card builder (`octo/v1`), and strict `card_action`
  * callback parser/resolver. Zero network/FS I/O imports.
  */
@@ -18,6 +18,7 @@ import {
 } from './ast.ts'
 
 export const INTERACTIVE_PROFILE = 'octo/interaction-v1'
+export const INTERACTIVE_PROFILE_V2 = 'octo/v2'
 export const DISPLAY_PROFILE = 'octo/v1'
 export const CARD_NONCE_KEY = 'dsh_card_nonce'
 export const INTERACTIVE_CARD_TTL_MS = 15 * 60_000
@@ -64,7 +65,7 @@ export interface InteractiveCardForm {
 
 export interface InteractiveCardPayload {
   readonly type: 17
-  readonly profile: typeof INTERACTIVE_PROFILE | typeof DISPLAY_PROFILE
+  readonly profile: typeof INTERACTIVE_PROFILE_V2 | typeof INTERACTIVE_PROFILE | typeof DISPLAY_PROFILE
   readonly card_version: typeof CARD_VERSION_1_5
   readonly plain: string
   readonly card: {
@@ -189,7 +190,7 @@ function buildChoiceNode(
 
 export function createInteractiveCard(
   form: InteractiveCardForm,
-  opts: { readonly nonce?: string; readonly maxInputTextBytes?: number } = {},
+  opts: { readonly nonce?: string; readonly maxInputTextBytes?: number; readonly serverProfile?: unknown } = {},
 ): { readonly payload: InteractiveCardPayload; readonly nonce?: string } {
   const title = cleanText(form.title, 160)
   const description = form.text === undefined ? undefined : cleanText(form.text, 2048)
@@ -268,9 +269,14 @@ export function createInteractiveCard(
     }, taken))
   }
 
+  // Submit is a profile capability, not a local action listed in actions[].
+  // Do not silently translate a frame after it has been validated or sent.
+  const profiles = isPlainRecord(opts.serverProfile) ? opts.serverProfile['profiles'] : undefined
+  const interactive = Array.isArray(profiles) && profiles.includes(INTERACTIVE_PROFILE_V2)
+    ? INTERACTIVE_PROFILE_V2 : INTERACTIVE_PROFILE
   const payload: InteractiveCardPayload = {
     type: 17,
-    profile: buttons.length > 0 ? INTERACTIVE_PROFILE : DISPLAY_PROFILE,
+    profile: buttons.length > 0 ? interactive : DISPLAY_PROFILE,
     card_version: CARD_VERSION_1_5,
     plain: description ? `${title}\n${description}` : title,
     card: {
@@ -302,7 +308,8 @@ export function supportsInteractiveProfile(
     || !profile['profiles'].includes(payload.profile)
     || policy?.['card_enabled'] !== true
     || policy['display_enabled'] !== true
-    || (payload.profile === INTERACTIVE_PROFILE && policy['interaction_enabled'] !== true)
+    || (payload.profile !== DISPLAY_PROFILE && policy['interaction_enabled'] !== true)
+    || (payload.profile === DISPLAY_PROFILE && Boolean(payload.card.actions?.length))
   ) {
     return false
   }

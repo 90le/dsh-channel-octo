@@ -58,30 +58,26 @@ export function routeParts(
   hasTopicsInGroup: boolean,
   labels: OctoTreeLabels,
 ): RoutePart[] {
-  const bot: RoutePart[] = multiBot
-    ? [{ key: `bot:${row.accountId}`, label: row.accountLabel || labels.botFallback }]
-    : []
+  const parts: RoutePart[] = []
+  if (multiBot) parts.push({ key: `bot:${row.accountId}`, label: row.accountLabel || labels.botFallback })
   if (row.type === 1) {
-    return [...bot, { key: 'dm', label: labels.dm }]
+    parts.push({ key: 'dm', label: labels.dm })
+    return parts
   }
-  const groups: RoutePart[] = [...bot, { key: 'groups', label: labels.group }]
+  parts.push({ key: 'groups', label: labels.group })
   const groupKey = resolveGroupKey(row)
   if (!groupKey) {
-    return [...groups, { key: 'unknown', label: labels.otherTopics }]
+    parts.push({ key: 'unknown', label: labels.otherTopics })
+    return parts
   }
   const groupLabel = (row.type === 2 ? row.groupName || row.name : row.groupName) || `${labels.group} ${shortId(groupKey)}`
-  const groupPart: RoutePart = { key: `group:${groupKey}`, label: groupLabel }
+  parts.push({ key: `group:${groupKey}`, label: groupLabel })
   if (row.type === 5) {
-    return [
-      ...groups,
-      groupPart,
-      { key: `topic:${row.address}`, label: row.name || `${labels.topic} ${shortId(row.address)}` },
-    ]
+    parts.push({ key: `topic:${row.address}`, label: row.name || `${labels.topic} ${shortId(row.address)}` })
+  } else if (hasTopicsInGroup) {
+    parts.push({ key: 'main', label: labels.mainArea })
   }
-  if (hasTopicsInGroup) {
-    return [...groups, groupPart, { key: 'main', label: labels.mainArea }]
-  }
-  return [...groups, groupPart]
+  return parts
 }
 
 export function projectOctoWorkspaces(
@@ -95,78 +91,77 @@ export function projectOctoWorkspaces(
   },
 ): ProjectedOctoWorkspaces {
   const { multiBot, labels, archivedOnly } = opts
-  const archivedSet = opts.archivedIds ? new Set(opts.archivedIds) : undefined
+  const archivedSet = archivedOnly ? new Set(opts.archivedIds) : undefined
 
   const eligible: ConversationSummary[] = []
   const groupsWithTopics = new Set<string>()
+  const groupKey = (row: ConversationSummary) => `${multiBot ? row.accountId : ''}:${resolveGroupKey(row)}`
   for (const row of rows) {
     if (!sessionById[row.id]) continue
-    if (archivedOnly && (!archivedSet || !archivedSet.has(row.id))) continue
+    if (archivedSet && !archivedSet.has(row.id)) continue
     eligible.push(row)
-    if (row.type === 5) {
-      const gk = resolveGroupKey(row)
-      if (gk) groupsWithTopics.add(`${multiBot ? row.accountId : ''}:${gk}`)
-    }
+    if (row.type === 5) groupsWithTopics.add(groupKey(row))
   }
 
-  const folderMap = new Map<string, SyntheticWorkspaceView>()
-  const memberSets = new Map<string, Set<string>>()
+  type Folder = Omit<SyntheticWorkspaceView, 'sessionIds'> & { sessionIds: string[] }
+  const folderMap = new Map<string, Folder>()
   const defaultExpansion: Record<string, boolean> = {}
 
+  let hasMain = false
   for (const row of eligible) {
-    const gk = resolveGroupKey(row)
-    const hasTopics = Boolean(gk) && groupsWithTopics.has(`${multiBot ? row.accountId : ''}:${gk}`)
+    const hasTopics = row.type === 2 && groupsWithTopics.has(groupKey(row))
+    if (hasTopics) hasMain = true
     const parts = routeParts(row, multiBot, hasTopics, labels)
     const encodedKeys: string[] = []
-    const partLabels: string[] = []
     const updated = Number(row.updatedAt || sessionById[row.id]?.updatedAt || 0)
     const createdAt = Number.isFinite(updated) && updated > 0 ? new Date(updated).toISOString() : ''
 
     for (let i = 0; i < parts.length; i += 1) {
       const part = parts[i]!
       encodedKeys.push(encodeURIComponent(part.key))
-      partLabels.push(part.label)
       const isLeaf = i === parts.length - 1
       if (archivedOnly && !isLeaf) continue
       const keyPath = encodedKeys.join('/')
       const id = `${OCTO_FOLDER_PREFIX}${keyPath}`
-      defaultExpansion[id] = true
       let folder = folderMap.get(id)
       if (!folder) {
+        defaultExpansion[id] = true
         folder = {
           workspaceId: id,
           id,
           path: `${OCTO_PATH_PREFIX}${keyPath}`,
-          title: archivedOnly ? partLabels.join(' / ') : part.label,
+          title: archivedOnly ? parts.map((p) => p.label).join(' / ') : part.label,
           createdAt,
-          sessionIds: [],
+          sessionIds: isLeaf ? [row.id] : [],
         }
         folderMap.set(id, folder)
-        memberSets.set(id, new Set())
-      }
-      if (isLeaf) {
-        const seen = memberSets.get(id)!
-        if (!seen.has(row.id)) {
-          seen.add(row.id)
-          folder.sessionIds.push(row.id)
-        }
+      } else if (isLeaf) {
+        folder.sessionIds.push(row.id)
       }
     }
   }
 
-  const items = [...folderMap.values()]
-  // Place each group's main folder before its topic siblings.
-  for (const main of folderMap.values()) {
-    if (!main.path.endsWith('/main')) continue
-    const topicPrefix = `${main.path.slice(0, -4)}topic%3A`
-    const firstTopicIdx = items.findIndex((f) => f.path.startsWith(topicPrefix))
-    const curIdx = items.indexOf(main)
-    if (firstTopicIdx >= 0 && firstTopicIdx < curIdx) {
-      items.splice(curIdx, 1)
-      items.splice(firstTopicIdx, 0, main)
+  const items = new Array<Folder>(folderMap.size)
+  let cursor = 0
+  // A main folder belongs at the earlier of its own slot and the first
+  // sibling topic. Removing a consumed main preserves all other insertion slots.
+  for (const folder of folderMap.values()) {
+    const topic = hasMain ? folder.id.lastIndexOf('/topic%3A') : -1
+    if (topic >= 0) {
+      const main = folderMap.get(folder.id.slice(0, topic) + '/main')
+      if (main) {
+        items[cursor++] = main
+        folderMap.delete(main.id)
+      }
+    } else if (folder.id.endsWith('/main')) {
+      folderMap.delete(folder.id)
     }
+    items[cursor++] = folder
   }
 
+  for (const folder of items) {
+    if (folder.sessionIds.length > 1) folder.sessionIds = [...new Set(folder.sessionIds)]
+  }
   return { items, defaultExpansion }
 }
 

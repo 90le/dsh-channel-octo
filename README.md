@@ -1,4 +1,4 @@
-# DSH Channel Octo (`v3.0.0`)
+# DSH Channel Octo (`v3.4.0`)
 
 将 **Octo IM** 原生接入 **DeepSeek Harness (DSH) Web**（`>=0.3.0`，兼容 `0.4.x+`）。基于全栈 **Strict TypeScript + React TSX + esbuild** 彻底重写，运行时仅保留 **`mdast-util-from-markdown` + `ws`** 两个依赖（零新增运行时依赖），直接使用 DSH 的原生会话、模型、预设、工具、审批与压缩能力。
 
@@ -17,7 +17,7 @@
 1. 安装插件：
 
    ```sh
-   dsh plugin --profile web add /absolute/path/dsh-channel-octo-3.0.0.tgz
+   dsh plugin --profile web add /absolute/path/dsh-channel-octo-3.4.0.tgz
    # 或直接从 GitHub 安装
    dsh plugin --profile web add github:90le/dsh-channel-octo
    ```
@@ -25,28 +25,20 @@
 2. 重启 DSH Web。
 3. 在左侧栏打开 **「Octo 工作台」**（原生 `main` 插槽，零 DOM 劫持）：
    - 点击 **「+ 添加机器人」**，按 3 步向导完成：**1. 令牌校验 → 2. 工作区与权限 → 3. 指令与行为**。
-   - 默认连接官方 Octo（`https://im.deepminer.com.cn/api`）；自建部署可在「运维与生态 → 自建 Octo 服务端地址」填写 HTTPS API 地址并重启生效。
+   - 默认连接官方 Octo（`https://im.deepminer.com.cn/api`）；自建部署可在「全局管理 → 自建 Octo 服务端地址」填写 HTTPS API 地址并重启生效。
 
 ---
 
-## v3.0.0 核心亮点
+## v3.4.0 工作台
 
-- **全栈 Strict TS + 单一契约源 (`src/contracts/`)**：前后端共享零依赖类型推导 Schema，编译期消除跨层 DTO 漂移、越权字段与原型污染。
-- **事件驱动并发调度（空闲 `0.0 SQL/s`）**：以 `LaneScheduler` 替代定时轮询，1–8 频道并发、同会话严格串行，入队到调度延迟 **`0.23ms`**（v2 为 `0–150ms`）。
-- **Singleflight + 分级安全缓存**：账号级 `cardProfile`（5m）、`rules`（10s）、`members`（30s）共享缓存与 `Promise.all` 并行鉴权，单次群聊回合 REST 调用从 `30–60 次` 降至 **`3 次`**；入站首检、写工具与最终交付仍坚持实时 live 校验。
-- **双层统一 SQLite（WAL）**：`registry.sqlite`（账号/配置/服务端/持久化 **`proactive_ledger` 限流与幂等账本**，重启不失效）+ 每 Bot 独立 `runtime.sqlite`（任务 `CHECK` 约束、频道覆写单一事实源、16ms 微批写入、原子 `VACUUM INTO` 备份）。
-- **全新 4 视图 React TSX Octo 工作台**：
-  - **总览**：真实 24h KPI（在线数、回复总数、并发中、TTFT/P95、待留意队列）、3 步快速上手、最近活跃会话一键直达、斜杠命令速查。
-  - **机器人与规则**：Bot 启停/重连/命令菜单发布与清理、可视化规则卡片、支持实时拉取 Bot 群聊/子区的多群差异化覆写（严格钳制不越权）。
-  - **主动推送**：持久化限流与静默时段路由、实时选群、一键测试推送。
-  - **运维与生态**：`octo-cli` 探测/GitHub SHA-256 一键安装与更新/多工作区 `AGENTS.md` 同步、只读 **Doctor 体检**（真实 WAF/卡片状态）、**Review 待核对队列**（仅明确未执行任务可重新入队）、脱敏配置导入导出与升级前备份。
-- **Delta SSE 实时同步 + 极简薄壳**：`dist/client/entry.js` 仅 **`15.88 KB`**（`studio.js` `119 KB` + `studio.css` `17 KB` 按需懒加载），移除全局 `MutationObserver`，通过 Delta SSE 局部刷新，支持 5,000+ 会话虚拟滚动。
-- **安全与边界收口**：
-  - 8 个安全斜杠命令：`/help`、`/status`、`/new`（**纯净开新会话，无交接摘要**）、`/stop`（插队取消）、`/compact`（调用 DSH 原生压缩）、`/rules`、`/tools`、`/model [arg]`。
-  - WAF 403 弹性降级（`compact → display → typing`），官方 JSON 业务 403 严格 fail-closed。
-  - 彻底移除旧版遗留：`0.2.x` 兼容层、`assistants` 双轨、Webhook 管理、OBO 代发、延迟表单、`handoff-summary`、`eco-cards`、`octo-text`。
+在左侧选择机器人。手机上点击当前机器人名称切换账号，底部导航提供总览、配置、推送和诊断。工作区路径、模型和权限等变更可能重新连接机器人，建议先确认任务已结束。
 
----
+- 配置分为连接与身份、模型与工具、人员与群范围、回复与会话、频道专属规则和工作区指令。应用机器人仅支持授权私聊。
+- 默认排队逐条回复。即时引导可在同一会话中用同一人的补充文本修正正在生成的回复。已执行的操作不会撤销，工具和共享会话有独立保护。详见 [能力说明](docs/CAPABILITIES.md)。
+- 全局管理提供多机器人回复偏好比较与批量应用、CLI、脱敏配置迁移、升级检查与备份。请逐个核对目标。推送需要明确选择已启用的目标并二次确认。
+- 升级前先检查空闲并备份。已有账号继续沿用各自配置。新建账号默认关闭文件和群命令。保留 DSH 原生会话、八项斜杠命令与不确定投递复核保护。
+
+以下数据来自历史版本，不能代表当前模型或部署的实际延迟。
 
 ## 实测对比（v2.0 基线 → v3.0.0）
 

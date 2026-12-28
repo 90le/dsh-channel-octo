@@ -24,13 +24,14 @@ function randomIdemKey(): string {
 }
 
 export interface ProactiveViewProps {
+  readonly onDirty?: (value:boolean)=>void
   readonly t: Translator
   readonly api: ApiClient
   readonly account: AccountSummary | undefined
   readonly canManage: boolean
 }
 
-export function ProactiveView({ t, api, account, canManage }: ProactiveViewProps) {
+export function ProactiveView({ t, api, account, canManage, onDirty }: ProactiveViewProps) {
   const [liveChannels, setLiveChannels] = useState<ChannelSummary[] | null>(null)
   const [selectedChannel, setSelectedChannel] = useState<ChannelSummary | null>(null)
   const [label, setLabel] = useState('')
@@ -43,6 +44,7 @@ export function ProactiveView({ t, api, account, canManage }: ProactiveViewProps
   const [quietOffset, setQuietOffset] = useState(480)
   const [routeNotice, setRouteNotice] = useState<{ tone: 'good' | 'bad'; text: string } | null>(null)
 
+  const [confirmTarget, setConfirmTarget] = useState('')
   const [testRouteKey, setTestRouteKey] = useState('')
   const [testText, setTestText] = useState(t('proactiveTestDefaultText'))
   const [testIdem, setTestIdem] = useState(randomIdemKey)
@@ -130,6 +132,7 @@ export function ProactiveView({ t, api, account, canManage }: ProactiveViewProps
     }
     try {
       await saveRouteMutation.mutate(route)
+      onDirty?.(false)
       routesQuery.reload()
       setRouteNotice({ tone: 'good', text: t('proactiveSaved') })
     } catch (err) {
@@ -151,7 +154,9 @@ export function ProactiveView({ t, api, account, canManage }: ProactiveViewProps
   }
 
   const handleTestPush = async () => {
-    const activeRoute = routes.find((r) => `${r.channel_type}:${r.channel_id}` === testRouteKey) ?? routes[0]
+    const activeRoute = routes.find((r) => r.enabled && `${r.channel_type}:${r.channel_id}` === testRouteKey)
+    if (!canManage || !account?.enabled || !testText.trim() || routesQuery.loading || routesQuery.error || confirmTarget !== testRouteKey) return
+    setConfirmTarget('')
     if (!activeRoute) return
     setTestNotice(null)
     try {
@@ -180,7 +185,8 @@ export function ProactiveView({ t, api, account, canManage }: ProactiveViewProps
     )
   }
 
-  const effectiveTestKey = testRouteKey || (routes[0] ? `${routes[0].channel_type}:${routes[0].channel_id}` : '')
+  const recipient = routes.find(r => r.enabled && `${r.channel_type}:${r.channel_id}` === testRouteKey)
+  const effectiveTestKey = recipient ? testRouteKey : ''
 
   return (
     <div className="dsho-v3-view">
@@ -238,13 +244,14 @@ export function ProactiveView({ t, api, account, canManage }: ProactiveViewProps
       </section>
 
       {/* Add / edit route form with live channel picker */}
-      <section className="dsho-v3-card">
+      <section className="dsho-v3-card" onChangeCapture={e=>{if((e.target as HTMLInputElement).type!=='search')onDirty?.(true)}}>
         <SectionHeader title={t('proactiveEditTitle')} />
         <ChannelPicker
           t={t}
           channels={channels}
           selectedId={selectedChannel?.channelId ?? ''}
           onSelect={(ch) => {
+            onDirty?.(true)
             setSelectedChannel(ch)
             setLabel(ch.name || '')
           }}
@@ -376,9 +383,10 @@ export function ProactiveView({ t, api, account, canManage }: ProactiveViewProps
               id="dsho-test-route"
               className="dsho-v3-select"
               value={effectiveTestKey}
-              onChange={(event) => setTestRouteKey(event.target.value)}
+              onChange={(event) => {setConfirmTarget(''); setTestRouteKey(event.target.value)}}
             >
-              {routes.map((route) => {
+              <option value="">{t('chooseRoute')}</option>
+              {routes.filter(r => r.enabled).map((route) => {
                 const key = `${route.channel_type}:${route.channel_id}`
                 return (
                   <option key={key} value={key}>
@@ -393,7 +401,7 @@ export function ProactiveView({ t, api, account, canManage }: ProactiveViewProps
               id="dsho-test-idem"
               className="dsho-v3-input dsho-v3-mono"
               value={testIdem}
-              onChange={(event) => setTestIdem(event.target.value)}
+              onChange={(event) => {setConfirmTarget(''); setTestIdem(event.target.value)}}
             />
           </Field>
         </div>
@@ -402,18 +410,29 @@ export function ProactiveView({ t, api, account, canManage }: ProactiveViewProps
             id="dsho-test-text"
             className="dsho-v3-textarea"
             value={testText}
-            onChange={(event) => setTestText(event.target.value)}
+            onChange={(event) => {setConfirmTarget(''); setTestText(event.target.value)}}
           />
         </Field>
         <div className="dsho-v3-row" style={{ justifyContent: 'flex-end' }}>
           <Button
             variant="primary"
-            disabled={!canManage || routes.length === 0 || pushMutation.pending}
-            onClick={handleTestPush}
+            disabled={!canManage || !account.enabled || !recipient || routesQuery.loading || !!routesQuery.error || !testText.trim() || pushMutation.pending}
+            onClick={() => setConfirmTarget(effectiveTestKey)}
           >
             {pushMutation.pending ? t('saving') : t('proactiveTestSend')}
           </Button>
         </div>
+        {recipient && confirmTarget && confirmTarget === effectiveTestKey && (
+          <div className="dsho-v3-card-soft dsho-v3-stack">
+            <strong>{t('confirmPush')}</strong>
+            <span>{account.label} → {recipient.label} ({effectiveTestKey})</span>
+            <p style={{whiteSpace:'pre-wrap'}}>{testText}</p>
+            <div className="dsho-v3-row">
+              <Button onClick={()=>setConfirmTarget('')}>{t('cancel')}</Button>
+              <Button variant="primary" onClick={handleTestPush} disabled={pushMutation.pending || routesQuery.loading || !!routesQuery.error || !canManage || !account.enabled}>{t('confirm')}</Button>
+            </div>
+          </div>
+        )}
       </section>
     </div>
   )

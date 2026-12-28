@@ -592,6 +592,30 @@ describe('v3 API gateway auth & security', () => {
 })
 
 describe('v3 API gateway caching, assets & SSE', () => {
+  it('cancels directory refresh on socket close and detaches the listener', async () => {
+    const host = createHostCtx({ admit: () => ({ peer: OWNER_PEER }) })
+    const app = createMockApp()
+    const pending = Promise.withResolvers()
+    const started = Promise.withResolvers()
+    app.listChannels = (_id, opts) => { started.resolve(opts); return pending.promise }
+    const dispose = registerWeb(host.ctx, app, { assetLoader: () => TEST_ASSETS })
+    try {
+      const req = makeReq({ url: `${API_BASE}/accounts/${ACC_ID}/channels?refresh=1`, headers: TRUSTED_GET })
+      const res = makeRes()
+      const result = host.registered.handler(req, res)
+      const opts = await started.promise
+      res.destroyed = true
+      res.emit('close')
+      pending.resolve({ channels: [] })
+      await result
+      assert.equal(opts.signal?.aborted, true)
+      assert.equal(res.listenerCount('close'), 0)
+      assert.equal(res.text, '')
+    } finally {
+      dispose()
+    }
+  })
+
   it('supports ETag/304 and Cache-Control: no-store on overview, studio.js, and studio.css', async () => {
     const host = createHostCtx({ admit: () => ({ peer: OWNER_PEER }) })
     const dispose = registerWeb(host.ctx, createMockApp(), { assetLoader: () => TEST_ASSETS })
@@ -600,7 +624,7 @@ describe('v3 API gateway caching, assets & SSE', () => {
       assert.equal(ov.res.status, 200)
       assert.equal(ov.res.getHeader('Cache-Control'), 'no-store')
       const ovEtag = ov.res.getHeader('ETag')
-      assert.match(ovEtag, /^"[a-f0-9]{16}-3"$/)
+      assert.match(ovEtag, /^"[a-f0-9]{16}-3-[a-f0-9]{32}"$/)
       assert.equal(ov.res.json().uiVersion, ovEtag.slice(1, 17))
 
       const ov304 = await host.call({
@@ -742,7 +766,10 @@ describe('v3 API gateway complete route contract', () => {
       await okJson('GET', `/accounts/${ACC_ID}/overrides`)
       await okJson('PUT', `/accounts/${ACC_ID}/overrides`, { channelId: 'g1', override: { model: 'deepseek-chat' } })
       await okJson('GET', `/accounts/${ACC_ID}/channels?refresh=1`)
-      assert.deepEqual(app.calls.at(-1), ['listChannels', ACC_ID, { refresh: true }])
+      const { signal } = app.calls.at(-1)[2]
+      assert.ok(signal instanceof AbortSignal)
+      assert.equal(signal.aborted, false)
+      assert.deepEqual(app.calls.at(-1), ['listChannels', ACC_ID, { refresh: true, signal }])
 
       // Proactive routes: all 3 mutation shapes
       const routePayload = {

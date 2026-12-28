@@ -2,6 +2,7 @@
  * Normalized Studio state store updated incrementally via typed Delta SSE events.
  * Zero JSON.stringify deep diffing: uses structural immutability per slice.
  */
+import { REVIEW_COUNT_CAP } from '../../contracts/review-limit.ts'
 import type {
   AccountSummary,
   ConversationSummary,
@@ -52,6 +53,7 @@ export interface KpiTotals {
   readonly avgTtftMs: number | null
   readonly p95TtftMs: number | null
   readonly reviewCount: number
+  readonly reviewCountLabel: string
   readonly wafBlocks: number
 }
 
@@ -122,137 +124,70 @@ export function applyOverview(
 }
 
 export function applySseEvent(state: StudioState, event: SseEvent, now = Date.now()): StudioState {
+  const { version } = event
+  if (event.type === 'ready') {
+    return {
+      ...state,
+      version,
+      stale: state.stale || (state.version > 0 && version !== state.version),
+      sseState: 'open',
+      lastUpdatedAt: now,
+    }
+  }
+  if (version <= state.version && event.type !== 'snapshot.stale') return state
+
+  const next = {
+    ...state,
+    version: Math.max(version, state.version),
+    stale: state.stale || state.loading || version > state.version + 1,
+    lastUpdatedAt: now,
+  }
   switch (event.type) {
-    case 'ready': {
-      const stale = state.version > 0 && event.version > state.version
-      return {
-        ...state,
-        version: state.version === 0 ? event.version : Math.max(state.version, event.version),
-        stale,
-        sseState: 'open',
-        lastUpdatedAt: now,
-      }
-    }
-
-    case 'account.status': {
-      const existing = state.accountsById[event.accountId]
-      if (!existing) {
-        return { ...state, version: Math.max(state.version, event.version), stale: true, lastUpdatedAt: now }
-      }
-      if (existing.status === event.status && existing.connectionIssue === event.connectionIssue && event.version <= state.version) {
-        return state
-      }
-      const updated: AccountSummary = {
-        ...existing,
-        status: event.status,
-      }
-      if (event.connectionIssue !== undefined) {
-        updated.connectionIssue = event.connectionIssue
-      } else {
-        delete updated.connectionIssue
-      }
-      return {
-        ...state,
-        version: Math.max(state.version, event.version),
-        accountsById: { ...state.accountsById, [event.accountId]: updated },
-        lastUpdatedAt: now,
-      }
-    }
-
-    case 'account.updated': {
-      const exists = Object.hasOwn(state.accountsById, event.account.id)
-      const accountIds = exists ? state.accountIds : [...state.accountIds, event.account.id]
-      return {
-        ...state,
-        version: Math.max(state.version, event.version),
-        accountRevision: event.account.revision ?? state.accountRevision,
-        accountIds,
-        accountsById: { ...state.accountsById, [event.account.id]: event.account },
-        lastUpdatedAt: now,
-      }
-    }
-
-    case 'metrics.updated': {
-      const existing = state.accountsById[event.accountId]
-      if (!existing) {
-        return { ...state, version: Math.max(state.version, event.version), stale: true, lastUpdatedAt: now }
-      }
-      return {
-        ...state,
-        version: Math.max(state.version, event.version),
-        accountsById: {
-          ...state.accountsById,
-          [event.accountId]: { ...existing, metrics: event.metrics },
-        },
-        lastUpdatedAt: now,
-      }
-    }
-
-    case 'conversation.updated': {
-      const prevConv = state.conversationsById[event.conversation.id]
-      const nextById = { ...state.conversationsById, [event.conversation.id]: event.conversation }
-      const needsSort = !prevConv || prevConv.updatedAt !== event.conversation.updatedAt
-      const conversationIds = needsSort ? sortConversationIds(nextById) : state.conversationIds
-      return {
-        ...state,
-        version: Math.max(state.version, event.version),
-        conversationsById: nextById,
-        conversationIds,
-        lastUpdatedAt: now,
-      }
-    }
-
+    case 'account.status':
+    case 'metrics.updated':
     case 'review.updated': {
       const existing = state.accountsById[event.accountId]
       if (!existing) {
-        return { ...state, version: Math.max(state.version, event.version), stale: true, lastUpdatedAt: now }
+        next.stale = true
+        break
       }
-      if (existing.metrics.reviewCount === event.reviewCount && event.version <= state.version) {
-        return state
+      const updated = { ...existing }
+      if (event.type === 'account.status') {
+        updated.status = event.status
+        if (event.connectionIssue !== undefined) updated.connectionIssue = event.connectionIssue
+        else delete updated.connectionIssue
+      } else {
+        updated.metrics = event.type === 'metrics.updated'
+          ? event.metrics
+          : { ...existing.metrics, reviewCount: event.reviewCount }
       }
-      return {
-        ...state,
-        version: Math.max(state.version, event.version),
-        accountsById: {
-          ...state.accountsById,
-          [event.accountId]: {
-            ...existing,
-            metrics: { ...existing.metrics, reviewCount: event.reviewCount },
-          },
-        },
-        lastUpdatedAt: now,
-      }
+      next.accountsById = { ...state.accountsById, [event.accountId]: updated }
+      break
     }
-
-    case 'server.updated': {
-      if (
-        state.server.current === event.current
-        && state.server.pending === event.pending
-        && event.version <= state.version
-      ) {
-        return state
-      }
-      return {
-        ...state,
-        version: Math.max(state.version, event.version),
-        server: {
-          ...state.server,
-          current: event.current,
-          pending: event.pending,
-        },
-        lastUpdatedAt: now,
-      }
+    case 'account.updated': {
+      const { account } = event
+      if (!Object.hasOwn(state.accountsById, account.id)) next.accountIds = [...state.accountIds, account.id]
+      next.accountRevision = account.revision ?? state.accountRevision
+      next.accountsById = { ...state.accountsById, [account.id]: account }
+      break
     }
-
-    case 'snapshot.stale': {
-      return {
-        ...state,
-        version: Math.max(state.version, event.version),
-        stale: true,
-        lastUpdatedAt: now,
+    case 'conversation.updated': {
+      const { conversation } = event
+      const prev = state.conversationsById[conversation.id]
+      next.conversationsById = { ...state.conversationsById, [conversation.id]: conversation }
+      if (!prev || prev.updatedAt !== conversation.updatedAt) {
+        next.conversationIds = sortConversationIds(next.conversationsById)
       }
+      break
     }
+    case 'server.updated':
+      next.server = { ...state.server, current: event.current, pending: event.pending }
+      break
+    case 'snapshot.stale':
+      next.stale = true
+      break
   }
+  return next
 }
 
 export function selectAccountsList(state: StudioState): AccountSummary[] {
@@ -273,12 +208,17 @@ export function selectConversationsList(state: StudioState): ConversationSummary
   return out
 }
 
+export function formatReviewCount(count: number, capped = count >= REVIEW_COUNT_CAP): string {
+  return capped ? `≥${count}` : String(count)
+}
+
 export function selectKpiTotals(state: StudioState): KpiTotals {
   let totalBots = 0
   let onlineBots = 0
   let activeTurns = 0
   let turnsTotal = 0
   let reviewCount = 0
+  let capped = false
   let wafBlocks = 0
   let ttftSum = 0
   let ttftCount = 0
@@ -292,6 +232,7 @@ export function selectKpiTotals(state: StudioState): KpiTotals {
     activeTurns += acc.metrics.activeTurns
     turnsTotal += acc.metrics.turnsTotal
     reviewCount += acc.metrics.reviewCount
+    if (acc.metrics.reviewCount >= REVIEW_COUNT_CAP) capped = true
     wafBlocks += acc.metrics.wafBlocks
     if (acc.metrics.avgTtftMs !== null) {
       ttftSum += acc.metrics.avgTtftMs
@@ -310,6 +251,7 @@ export function selectKpiTotals(state: StudioState): KpiTotals {
     avgTtftMs: ttftCount > 0 ? Math.round(ttftSum / ttftCount) : null,
     p95TtftMs: maxP95Ttft,
     reviewCount,
+    reviewCountLabel: formatReviewCount(reviewCount, capped),
     wafBlocks,
   }
 }
@@ -354,7 +296,7 @@ export class StudioStore {
   private state: StudioState
   private readonly listeners = new Set<() => void>()
   private refreshFlight: Promise<void> | null = null
-  private refreshQueued = false
+  private stream = 0
 
   constructor(initial?: OverviewResponse) {
     this.state = initial ? applyOverview(createInitialState(), initial) : createInitialState()
@@ -380,7 +322,9 @@ export class StudioStore {
   }
 
   dispatchEvent(event: SseEvent): void {
-    this.setState(applySseEvent(this.state, event))
+    const next = applySseEvent(this.state, event)
+    // An EventSource reconnect can start a new server generation at the same version.
+    this.setState(event.type === 'ready' && ++this.stream > 1 ? { ...next, stale: true } : next)
   }
 
   setLoading(loading: boolean): void {
@@ -399,25 +343,32 @@ export class StudioStore {
   }
 
   refresh(api: StoreTransport, opts?: { force?: boolean; signal?: AbortSignal }): Promise<void> {
+    const signal = opts?.signal
+    if (signal?.aborted) return Promise.resolve()
     if (this.refreshFlight) {
-      this.refreshQueued = true
-      return this.refreshFlight
+      // Coalesce queued consumers, but never inherit a cancelled caller's signal.
+      return this.refreshFlight.then(() => this.refreshFlight ?? this.refresh(api, opts))
     }
-    const force = opts?.force === true
-    if (this.state.version === 0) this.setLoading(true)
+    const { version, etag, stale } = this.state
+    const stream = this.stream
+    if (!version) this.setLoading(true)
+    const outdated = () => signal?.aborted || (stream !== this.stream && (this.stream > 1 || this.state.stale))
     const run = (async () => {
       try {
         const res = await api.fetchOverview({
-          etag: force ? undefined : this.state.etag || undefined,
-          signal: opts?.signal,
+          etag: opts?.force || stale ? undefined : etag || undefined,
+          signal,
         })
+        if (outdated()) return
         if (res.notModified) {
-          this.setState({ ...this.state, loading: false, stale: false, error: null })
+          this.setState({ ...this.state, loading: false, error: null })
           return
         }
+        // A disconnected GET-only client can observe a legitimate server restart.
+        if (res.data.version < this.state.version && (version !== this.state.version || this.state.sseState === 'open')) return
         this.hydrate(res.data, res.etag)
       } catch (err) {
-        if (opts?.signal?.aborted) return
+        if (outdated()) return
         const code = err && typeof err === 'object' && typeof (err as { code?: unknown }).code === 'string'
           ? (err as { code: string }).code
           : 'unavailable'
@@ -425,10 +376,6 @@ export class StudioStore {
       }
     })().finally(() => {
       this.refreshFlight = null
-      if (this.refreshQueued && !opts?.signal?.aborted) {
-        this.refreshQueued = false
-        void this.refresh(api, { force: true, signal: opts?.signal })
-      }
     })
     this.refreshFlight = run
     return run
@@ -456,13 +403,27 @@ export class StudioStore {
       }, intervalMs)
     }
 
+    // One catch-up at a time. A burst across its GET becomes at most one
+    // follow-up, and only if the stream actually advanced during the attempt.
+    let catchingUp = false
+    const catchUp = () => {
+      if (catchingUp || disposed || !this.state.stale) return
+      catchingUp = true
+      const { version } = this.state
+      const stream = this.stream
+      void this.refresh(api, { force: true, signal: controller.signal }).finally(() => {
+        catchingUp = false
+        if (disposed || !this.state.stale || this.state.error) return
+        if (version !== this.state.version || stream !== this.stream) catchUp()
+        else if (this.state.loading) this.setLoading(false)
+      })
+    }
+
     const handleEvent = (raw: string, fallbackType?: string) => {
       const event = parseSseData(raw, fallbackType)
-      if (!event) return
+      if (!event || disposed) return
       this.dispatchEvent(event)
-      if (this.state.stale || event.type === 'snapshot.stale') {
-        void this.refresh(api, { force: true, signal: controller.signal })
-      }
+      catchUp()
     }
 
     const onVisibility = () => {

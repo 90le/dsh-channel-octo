@@ -583,6 +583,7 @@ export const groupOps: readonly ErasedOpDefinition[] = [
     skipDefaultAccess: true,
     input: DiscoveryGroupInput,
     async handler({ services, sender, args, signal }) {
+      services.resolveScope({ channel_type: 2, channel_id: args.group_no })
       await verifyOwnerDiscovery(services, sender, signal)
       const rosterRaw = await discoveryGet(services, `/v1/bot/groups/${args.group_no}/members`, signal, UNAVAILABLE_GROUP_ERRORS)
       const roster = memberRows(rosterRaw)
@@ -618,6 +619,7 @@ export const groupOps: readonly ErasedOpDefinition[] = [
     skipDefaultAccess: true,
     input: DiscoveryGroupMembersInput,
     async handler({ services, sender, args, signal }) {
+      services.resolveScope({ channel_type: 2, channel_id: args.group_no })
       await verifyOwnerDiscovery(services, sender, signal)
       const rosterRaw = await discoveryGet(services, `/v1/bot/groups/${args.group_no}/members`, signal, UNAVAILABLE_GROUP_ERRORS)
       const roster = memberRows(rosterRaw)
@@ -680,6 +682,7 @@ export const groupOps: readonly ErasedOpDefinition[] = [
     skipDefaultAccess: true,
     input: DiscoveryGroupMembersInput,
     async handler({ services, sender, args, signal }) {
+      services.resolveScope({ channel_type: 2, channel_id: args.group_no })
       await verifyOwnerDiscovery(services, sender, signal)
       const page = args.page ?? 1
       const size = args.limit ?? 10
@@ -690,7 +693,7 @@ export const groupOps: readonly ErasedOpDefinition[] = [
       }
       const rows = list(raw['list'], size).map((row) =>
         services.parseThread(row, { group: args.group_no, route: { channel_id: args.group_no, channel_type: 2 }, root: `/v1/bot/groups/${args.group_no}` }),
-      )
+      ).filter(row => services.config.channelPolicy === 'joined' || services.config.threads.has(row.channel_id))
       return { threads: rows, page, more: page * size < raw['count'] && page < 1000 }
     },
   }),

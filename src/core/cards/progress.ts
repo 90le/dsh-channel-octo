@@ -155,7 +155,17 @@ export interface ProgressPhaseGroup {
   readonly actions: readonly ProgressActionItem[]
 }
 
+export interface ProgressTiming {
+  readonly waitMs: number
+  readonly executionMs: number
+  readonly ttftMs?: number
+  readonly step?: number
+}
+
 export interface ProgressFrameInput {
+  readonly timing?: ProgressTiming
+  readonly previous?: readonly ProgressTiming[]
+  readonly pending?: number
   readonly mode: ResolvedCardMode
   readonly reasoningId: string
   readonly phase: ProgressPhase | ProgressOutcome
@@ -268,6 +278,12 @@ const disclosureTargets = (id: string, expanded: boolean): CardVisibilityTarget[
   visibility(`${id}_close`, expanded),
 ]
 
+// The two glyphs are invariant across turns. Per-card state stays local.
+const chevronUrls = ['m6 9l6 6l6-6', 'm18 15l-6-6l-6 6'].map(path => {
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24"><path fill="none" stroke="#a1a6ab" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="${path}"/></svg>`
+  return `data:image/svg+xml,${encodeURIComponent(svg)}`
+})
+
 function chevronControls(
   id: string,
   label: string,
@@ -277,9 +293,7 @@ function chevronControls(
 ): CardElement[] {
   return [false, true].map((expanded) => {
     const title = (expanded ? '收起' : '展开') + label
-    const path = expanded ? 'm18 15l-6-6l-6 6' : 'm6 9l6 6l6-6'
-    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24"><path fill="none" stroke="#a1a6ab" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="${path}"/></svg>`
-    const icon = image(`data:image/svg+xml,${encodeURIComponent(svg)}`, {
+    const icon = image(chevronUrls[expanded ? 1 : 0]!, {
       altText: title,
       size: 'Small',
       width: '14px',
@@ -348,8 +362,9 @@ function buildCompactBody(
               : 'session'
       }`,
   }))
-  const outer = 'octo_progress'
-  const all = 'octo_progress_all'
+  // Card-local IDs recur in every toggle target. Keep them short on the wire.
+  const outer = 'p'
+  const all = 'pa'
   const allTargets = (expanded: boolean): CardVisibilityTarget[] => [
     ...[outer, ...groups.map((g) => g.id)].flatMap((id) => disclosureTargets(id, expanded)),
     visibility(`${all}_open`, !expanded),
@@ -449,6 +464,11 @@ function buildTimelineActions(
   return { actions, omitted, activeCount, failedCount }
 }
 
+function timingSummary(timing: ProgressTiming): string {
+  const { waitMs, executionMs } = timing
+  return `排队 ${formatCompactMs(waitMs)} · 执行 ${formatCompactMs(executionMs)} · 总计 ${formatCompactMs(waitMs + executionMs)}`
+}
+
 export function renderProgressFrame(input: ProgressFrameInput): RenderedProgressFrame {
   const terminal = OUTCOMES.has(input.phase)
   const detailLevel: ProgressDetail = input.detailLevel ?? 'detailed'
@@ -470,13 +490,16 @@ export function renderProgressFrame(input: ProgressFrameInput): RenderedProgress
 
   const label = input.interrupted ? '任务已停止' : PROGRESS_LABELS[actual]
   const state = WIRE_STATES[actual]
-  const elapsed = `已用时 ${formatDurationZh(input.seconds)}`
+  const elapsed = input.timing ? timingSummary(input.timing) : `已用时 ${formatDurationZh(input.seconds)}`
+  const previous = input.previous ?? []
   const timeline = input.toolTimeline ?? []
   const calls = Math.max(input.calls ?? 0, timeline.length)
   const files = Math.max(input.files ?? 0, input.deliverableNames?.length ?? 0)
 
-  const summary = [
+  const currentSummary = [
+    previous.length ? `第 ${previous.length + 1} 条` : '',
     elapsed,
+    !terminal && input.pending ? `排队中 ${input.pending >= 3 ? '至少 3' : input.pending} 条` : '',
     detailLevel === 'detailed' && input.ttftMs !== undefined && input.ttftMs > 0
       ? `首字 ${formatCompactMs(input.ttftMs)}`
       : '',
@@ -484,6 +507,15 @@ export function renderProgressFrame(input: ProgressFrameInput): RenderedProgress
     calls > 0 ? `${calls} 次工具` : '',
     files > 0 ? `已发 ${files} 个文件` : '',
   ].filter(Boolean).join(' · ')
+
+  const summary = previous.length ? [
+    ...previous.map((timing, i) => [
+      `第 ${i + 1} 条已完成`, timingSummary(timing),
+      detailLevel === 'detailed' && timing.ttftMs ? `首字 ${formatCompactMs(timing.ttftMs)}` : '',
+      detailLevel !== 'minimal' && timing.step ? `第 ${timing.step} 步` : '',
+    ].filter(Boolean).join(' · ')),
+    currentSummary,
+  ].join('\n') : currentSummary
 
   const badgeText = terminal
     ? actual === 'completed'
@@ -537,7 +569,7 @@ export function renderProgressFrame(input: ProgressFrameInput): RenderedProgress
       }
       if (liveActions.length > 0) {
         phases.push({
-          id: 'octo_progress_live',
+          id: 'pl',
           thought: '实时动态',
           status: actual === 'thinking' ? '思考中' : actual === 'responding' ? '输出中' : '进行中',
           tone: 'Accent',
@@ -554,7 +586,7 @@ export function renderProgressFrame(input: ProgressFrameInput): RenderedProgress
           ? `异常 ${built.failedCount}/${timeline.length}`
           : `已完成 ${timeline.length}`
       phases.push({
-        id: 'octo_progress_tools',
+          id: 'pt',
         thought: detailLevel === 'detailed' ? '工具执行' : '执行轨迹',
         status: groupStatus,
         tone: built.failedCount > 0 ? 'Attention' : built.activeCount > 0 ? 'Accent' : 'Good',
@@ -568,7 +600,7 @@ export function renderProgressFrame(input: ProgressFrameInput): RenderedProgress
         ? names.map((name) => makeProgressAction('交付文件', name, 'done'))
         : [makeProgressAction('附件', `已发送 ${files} 个文件`, 'done')]
       phases.push({
-        id: 'octo_progress_files',
+          id: 'pf',
         thought: '文件交付',
         status: `${files} 个`,
         tone: 'Good',
@@ -578,7 +610,7 @@ export function renderProgressFrame(input: ProgressFrameInput): RenderedProgress
 
     if (phases.length === 0) {
       phases.push({
-        id: 'octo_progress_session',
+          id: 'ps',
         thought: '处理状态',
         actions: [makeProgressAction('状态', label, actual === 'completed' ? 'done' : actual === 'error' ? 'failed' : 'active')],
       })

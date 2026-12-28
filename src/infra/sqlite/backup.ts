@@ -2,8 +2,8 @@
  * Atomic SQLite backup helper using VACUUM INTO -> PRAGMA quick_check -> atomic rename.
  */
 import { randomUUID } from 'node:crypto'
-import { copyFileSync, mkdirSync, renameSync, statSync, unlinkSync } from 'node:fs'
-import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
+import { mkdirSync, renameSync, statSync, unlinkSync } from 'node:fs'
+import { basename, dirname, isAbsolute, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 
 export interface BackupResult {
@@ -48,12 +48,10 @@ export function backupSqliteAtomic(
   let verifyDb: DatabaseSync | null = null
   try {
     srcDb = new DatabaseSync(sourcePath, { readOnly: true })
-    try {
-      const escaped = tempPath.replace(/'/g, "''")
-      srcDb.exec(`VACUUM INTO '${escaped}'`)
-    } catch {
-      copyFileSync(resolve(sourcePath), tempPath)
-    }
+    // A main-file copy can pass quick_check while missing committed WAL rows.
+    // Publish only a complete SQLite snapshot, keeping prior backups on error.
+    const escaped = tempPath.replace(/'/g, "''")
+    srcDb.exec(`VACUUM INTO '${escaped}'`)
     srcDb.close()
     srcDb = null
 

@@ -49,6 +49,8 @@ const DEFAULT_SEGMENT_CHARS = 1_800
 const TRUNCATE_NOTICE = '\n\n（其余内容请在 DSH 会话中查看）'
 
 export function finalMentions(text: string, members: readonly MentionMember[] = []): FinalMentionsResult {
+  // Every match in a text node starts with the literal "@[" in the source.
+  if (!text.includes('@[')) return { text }
   const known = new Map<string, { uid: string; name: string }>()
   for (const row of members) {
     if (
@@ -134,6 +136,9 @@ function splitOversizedCodeBlock(block: string, target: number): string[] {
 }
 
 export function textSegments(text: string, target = DEFAULT_SEGMENT_CHARS): string[] {
+  // UTF-16 length bounds the code point count from above. Whitespace-only
+  // input still uses the parser because it can have no root blocks.
+  if (text.length <= target && text.trim()) return [text]
   const tree = fromMarkdown(text) as unknown as MdastNode
   const roots = tree.children ?? []
   if (roots.length === 0) return text ? [text] : []

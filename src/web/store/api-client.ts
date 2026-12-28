@@ -268,8 +268,9 @@ export function createApiClient(config: ApiClientConfig = {}) {
       return request<DoctorReport>(`/accounts/${enc(accountId)}/doctor`, { method: 'POST', body: {}, signal, timeoutMs: 25_000 })
     },
 
-    fetchReviews(accountId: string, signal?: AbortSignal): Promise<ReviewListResponse> {
-      return request<ReviewListResponse>(`/accounts/${enc(accountId)}/reviews`, { signal })
+    fetchReviews(accountId: string, signal?: AbortSignal, beforeSeq?: number): Promise<ReviewListResponse> {
+      const query = beforeSeq === undefined ? '' : `?beforeSeq=${enc(String(beforeSeq))}`
+      return request<ReviewListResponse>(`/accounts/${enc(accountId)}/reviews${query}`, { signal })
     },
 
     disposeReview(accountId: string, seq: number, action: 'archive' | 'dismiss' | 'requeue', signal?: AbortSignal): Promise<unknown> {

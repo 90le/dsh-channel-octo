@@ -305,6 +305,7 @@ export class RegistryDb {
       mentionPolicy: record.mentionPolicy,
       threadRuleMode: record.threadRuleMode,
       progress: record.progress,
+      progressDetail: record.progressDetail,
       progressExpansion: record.progressExpansion,
       timeoutMs: record.timeoutMs,
       maxConcurrentTurns: record.maxConcurrentTurns,

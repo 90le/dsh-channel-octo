@@ -40,7 +40,10 @@ const jobs = [
       outfile: resolve(outDir, 'server/index.js'),
       external: serverExternals,
       sourcemap: false,
-      minify: false,
+      // Keep identifiers, stack frame names and syntax intact. Bound generated
+      // lines so a production traceback still points to a small piece of code.
+      minifyWhitespace: true,
+      lineLimit: 140,
       legalComments: 'none',
     },
   },
@@ -76,6 +79,9 @@ const jobs = [
       platform: 'browser',
       target: 'es2024',
       outfile: resolve(outDir, 'client/studio.js'),
+      // The gateway already serves Studio as UTF-8. Keep localized strings
+      // in that encoding rather than expanding each character into an escape.
+      charset: 'utf8',
       external: clientExternals,
       jsx: 'automatic',
       minify: true,

@@ -63,6 +63,8 @@ export interface AttachmentInput {
   readonly bytes: Buffer
   readonly name?: string
   readonly mime?: string
+  /** Only for ordered media. Unordered voice transcripts are already in the prompt. */
+  readonly transcript?: string
 }
 
 export interface QuoteReference {
@@ -403,15 +405,29 @@ export async function prepareInput(
     const ordered: PendingPart[] =
       order === undefined
         ? [...(text.trim() ? ([{ type: 'text', text }] as PendingPart[]) : []), ...parts]
-        : order
-            .map((part): PendingPart | undefined => {
-              if (typeof part?.media === 'number' && Number.isInteger(part.media)) {
-                return parts[part.media]
-              }
-              if (typeof part?.text === 'string') return { type: 'text', text: part.text }
-              return undefined
-            })
-            .filter((part): part is PendingPart => part !== undefined)
+        : []
+    if (order) {
+      for (const part of order) {
+        if (typeof part?.media === 'number' && Number.isInteger(part.media)) {
+          const media = parts[part.media]
+          const attachment = attachments[part.media]
+          if (!media || !attachment) continue
+          ordered.push(media)
+          if (attachment.transcript) {
+            // References must stay bounded and escaped, even if a transcript contains a
+            // literal current-message delimiter.
+            const quotedAudio = quoted.has(part.media)
+            const transcript = quotedAudio
+              ? quoteAttachmentExcerpt(attachment.name ?? 'audio', attachment.transcript, quotedBytes)
+              : `[语音转写]\n${attachment.transcript}`
+            if (quotedAudio) quotedBytes -= Buffer.byteLength(transcript, 'utf8')
+            ordered.push({ type: 'text', text: transcript })
+          }
+        } else if (typeof part?.text === 'string') {
+          ordered.push({ type: 'text', text: part.text })
+        }
+      }
+    }
 
     const content: PreparedContentPart[] = []
     for (const part of ordered) {

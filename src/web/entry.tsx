@@ -279,7 +279,7 @@ export function apply(ctx: ContextWithEffect): void {
     const state = useStoreState()
     const kpis = selectKpiTotals(state)
     if (kpis.reviewCount > 0) {
-      return <span className="dsho-v3-pill-badge">{kpis.reviewCount}</span>
+      return <span className="dsho-v3-pill-badge">{kpis.reviewCountLabel}</span>
     }
     if (kpis.onlineBots > 0) {
       return <span className="dsho-v3-dot" aria-label="online" />
@@ -313,7 +313,7 @@ export function apply(ctx: ContextWithEffect): void {
             <span>{text.settingsActiveTurns}</span>
           </div>
           <div className="dsho-v3-settings-stat">
-            <strong>{kpis.reviewCount}</strong>
+            <strong>{kpis.reviewCountLabel}</strong>
             <span>{text.settingsReviews}</span>
           </div>
         </div>

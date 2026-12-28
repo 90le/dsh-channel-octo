@@ -1,21 +1,10 @@
-/**
- * dsh-channel-octo v3.0 vs v2.0 Benchmark Suite.
- *
- * Captured v2.0 reference baselines (prior to legacy v2 removal):
- *   - Backend JS:          82 files, 17,225 lines, 897.3 KB
- *   - Frontend JS:         15 files,  4,631 lines, 303.4 KB
- *   - Total src JS:        97 files, 21,856 lines, 1,200.7 KB
- *   - Idle SQL queries/s:  ~6.7 SQL/s per bot (150ms Worker.drain poll + 500ms card poll = ~8.7 SQL/s)
- *   - Enqueue-to-dispatch: 0-150ms (polling interval)
- *   - Group turn REST:     30-60 serial/repeated calls (un-cached)
- *   - SQLite WAL 500-row:  0.77ms (646,998 rows/s)
- *   - Telemetry 1k turns:  3.10ms
- *   - boundedMarkdown 100: 58.03ms
- */
+/** Local component measurements with temporary SQLite files and mocked HTTP. */
+import assert from 'node:assert/strict'
 import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join, relative, resolve } from 'node:path'
+import { join, resolve } from 'node:path'
 import { performance } from 'node:perf_hooks'
+import { setImmediate, setTimeout } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 
 import { LaneScheduler, AccountTelemetry } from '../src/app/index.ts'
@@ -25,6 +14,7 @@ import { RuntimeDb } from '../src/infra/sqlite/index.ts'
 
 const root = resolve(fileURLToPath(import.meta.url), '../..')
 const srcDir = resolve(root, 'src')
+const { name, version } = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
 
 function walk(dir) {
   const out = []
@@ -39,28 +29,21 @@ function walk(dir) {
 const fmtMs = (ms) => `${ms.toFixed(2)}ms`
 const results = []
 
-// 1. Idle SQL queries/sec (LaneScheduler idle for 300ms vs v2's ~6.7 SQL/s/bot)
+// 1. Measure the empty scheduler only. The initial wake calibrates its counter.
 {
   const dir = mkdtempSync(join(tmpdir(), 'octo-bench-idle-'))
   const store = new RuntimeDb(join(dir, 'runtime.sqlite'), 'bench_bot')
-  let sqlCalls = 0
-  const wrapped = Object.create(store)
-  for (const method of ['queuedCount', 'queuedRoutes', 'claimNextJob', 'nextRetryAt']) {
-    if (typeof store[method] === 'function') {
-      wrapped[method] = (...args) => {
-        sqlCalls += 1
-        return store[method](...args)
-      }
-    }
-  }
-  const scheduler = new LaneScheduler(wrapped, async () => {}, { maxConcurrentTurns: 4 })
+  const scheduler = new LaneScheduler(store, async () => {}, { maxConcurrentTurns: 4 })
   try {
     scheduler.wake()
-    await new Promise((r) => setTimeout(r, 20))
-    sqlCalls = 0
-    await new Promise((r) => setTimeout(r, 300))
-    const idleSqlPerSec = sqlCalls / 0.3
-    results.push(['Idle SQL queries/sec', `${idleSqlPerSec.toFixed(1)} SQL/s`, 'v2 baseline: ~6.7 SQL/s/bot (+2.0 card poll)'])
+    const wakeQueries = scheduler.stats.sqlQueries
+    assert.ok(wakeQueries > 0, 'scheduler query counter did not observe the initial wake')
+    const start = performance.now()
+    await setTimeout(1000)
+    const elapsed = performance.now() - start
+    const idleQueries = scheduler.stats.sqlQueries - wakeQueries
+    results.push(['Idle SQL (scheduler only)', `${(idleQueries * 1000 / elapsed).toFixed(2)} SQL/s`,
+      `wakeQueries=${wakeQueries}, idleQueries=${idleQueries}, interval=${fmtMs(elapsed)}, timer=${scheduler.hasTimer}`])
   } finally {
     await scheduler.stop()
     store.close()
@@ -68,37 +51,64 @@ const results = []
   }
 }
 
-// 2. Enqueue-to-dispatch latency (<1ms vs v2's 0-150ms)
+// 2. One route, one job at a time. Time through callback entry, then finish
+// each job locally so that the next wake cannot redispatch the same queue head.
 {
   const dir = mkdtempSync(join(tmpdir(), 'octo-bench-lat-'))
   const store = new RuntimeDb(join(dir, 'runtime.sqlite'), 'bench_bot')
+  const warmup = 50
+  const samples = 1000
   const latencies = []
-  let resolveDone
   let enqueuedAt = 0
+  let dispatchedSeq
+  let failure
   const scheduler = new LaneScheduler(
     store,
-    async () => {
+    async ({ seq }) => {
       latencies.push(performance.now() - enqueuedAt)
-      resolveDone()
+      assert.notEqual(seq, dispatchedSeq, 'scheduler repeated the previous queue head')
+      dispatchedSeq = seq
+      store.markJobRunning(seq, 'bench_session')
+      store.markJobReady(seq, 'pong')
+      store.markJobSending(seq)
+      store.markJobSent(seq, String(seq))
     },
-    { maxConcurrentTurns: 4 },
+    {
+      maxConcurrentTurns: 4,
+      onError: (error) => {
+        failure = error
+        void scheduler.stop()
+      },
+    },
   )
   try {
-    for (let i = 0; i < 20; i++) {
-      const done = new Promise((r) => { resolveDone = r })
+    for (let i = 0; i < warmup + samples; i++) {
+      const messageId = String(800000000000000 + i)
       enqueuedAt = performance.now()
-      store.addJob(`800000000000${String(i).padStart(3, '0')}`, {
-        messageId: `800000000000${String(i).padStart(3, '0')}`,
+      const added = store.addJob(messageId, {
+        messageId,
+        messageSeq: i + 1,
         sender: 'user_1',
         text: `ping ${i}`,
         channelType: 1,
         channelId: 'user_1',
       })
       scheduler.wake()
-      await done
+      await setImmediate()
+      if (failure) throw failure
+      assert.ok(added.inserted)
+      assert.equal(dispatchedSeq, added.seq)
     }
-    const avgLat = latencies.reduce((a, b) => a + b, 0) / latencies.length
-    results.push(['Enqueue-to-dispatch latency', fmtMs(avgLat), `max=${fmtMs(Math.max(...latencies))}; v2: 0-150ms`])
+    const { sent } = store.db.prepare(
+      "SELECT COUNT(DISTINCT result_id) AS sent FROM jobs WHERE state = 'sent' AND attempts = 1",
+    ).get()
+    assert.equal(sent, warmup + samples)
+    assert.equal(scheduler.stats.completed, sent)
+    assert.equal(latencies.length, sent)
+    const sorted = latencies.slice(warmup).sort((a, b) => a - b)
+    const percentile = (q) => fmtMs(sorted[Math.ceil(q * samples) - 1])
+    results.push(['Enqueue-to-dispatch latency', `p50=${percentile(0.5)}, p95=${percentile(0.95)}`,
+      `max=${percentile(1)}, samples=${samples}, warmup=${warmup}, sent=${sent} local`])
   } finally {
     await scheduler.stop()
     store.close()
@@ -106,7 +116,7 @@ const results = []
   }
 }
 
-// 3. Single group-turn Octo REST HTTP calls (Singleflight + tiered cache + parallelization vs v2's 30-60)
+// 3. Read coalescing and cache hits for members, card profile and rules.
 {
   const groupId = 'f'.repeat(32)
   let httpCalls = 0
@@ -114,37 +124,14 @@ const results = []
     httpCalls += 1
     const u = String(url)
     if (u.endsWith('/members')) {
-      return new Response(JSON.stringify({ members: [{ uid: 'bot_1', robot: 1, status: 1 }, { uid: 'user_1', robot: 0, status: 1 }] }), {
-        status: 200,
-        headers: { 'content-type': 'application/json' },
-      })
+      return Response.json({ members: [{ uid: 'bot_1', robot: 1, status: 1 }, { uid: 'user_1', robot: 0, status: 1 }] })
     }
-    if (u.endsWith(`/${groupId}`)) {
-      return new Response(JSON.stringify({ group_no: groupId, name: 'Bench Group', status: 1 }), {
-        status: 200,
-        headers: { 'content-type': 'application/json' },
-      })
-    }
-    if (u.includes('/md')) {
-      return new Response(JSON.stringify({ content: '# Group rules', version: 1 }), {
-        status: 200,
-        headers: { 'content-type': 'application/json' },
-      })
-    }
-    if (u.endsWith('/card/profile')) {
-      return new Response(JSON.stringify({ profile: 'compact' }), {
-        status: 200,
-        headers: { 'content-type': 'application/json' },
-      })
-    }
-    return new Response(JSON.stringify({ status: 200, message_id: '1' }), {
-      status: 200,
-      headers: { 'content-type': 'application/json' },
-    })
+    if (u.endsWith('/md')) return Response.json({ content: '# Group rules', version: 1 })
+    if (u.endsWith('/card/profile')) return Response.json({ profile: 'compact' })
+    throw new Error('unexpected benchmark request')
   }
   const client = new OctoClient({ apiBase: 'https://im.deepminer.com.cn/api', token: 'bf_bench_token', fetchImpl })
-  // Simulate concurrent & repeated reads within a single group turn
-  await Promise.all([
+  const concurrent = await Promise.all([
     client.getGroupMembers(groupId),
     client.getGroupMembers(groupId),
     client.getGroupMembers(groupId),
@@ -153,10 +140,10 @@ const results = []
     client.rules(2, groupId),
     client.rules(2, groupId),
   ])
-  await client.getGroupMembers(groupId)
-  await client.cardProfile()
-  await client.rules(2, groupId)
-  results.push(['Group turn REST calls (cached)', `${httpCalls} calls`, 'v2 baseline: 30-60 serial/repeated calls'])
+  const initialCalls = httpCalls
+  const repeated = [await client.getGroupMembers(groupId), await client.cardProfile(), await client.rules(2, groupId)]
+  results.push(['Cached reads (OctoClient)', `${httpCalls} mock HTTP calls`,
+    `${concurrent.length + repeated.length} reads, initial=${initialCalls}, repeated=${httpCalls - initialCalls}`])
 }
 
 // 4. SQLite WAL micro-batch write throughput (500 rows)
@@ -171,7 +158,8 @@ const results = []
     }
     store.batch.flush()
     const ms = performance.now() - t0
-    results.push(['SQLite WAL batch write (500)', fmtMs(ms), `${Math.round((N / Math.max(0.01, ms)) * 1000)} rows/s; v2: 0.77ms (raw tx)`])
+    assert.equal(store.db.prepare('SELECT COUNT(*) AS rows FROM inbox_seen').get().rows, N)
+    results.push([`SQLite WAL inbox_seen (${N})`, fmtMs(ms), `${Math.round((N / ms) * 1000)} rows/s`])
   } finally {
     store.close()
     rmSync(dir, { recursive: true, force: true })
@@ -189,16 +177,16 @@ const results = []
   }
   const snap = tel.snapshot('online')
   const ms = performance.now() - t0
-  results.push(['Telemetry (1,000 turns + snap)', fmtMs(ms), `turnsTotal=${snap.metrics.turnsTotal}; v2: 3.10ms`])
+  results.push(['Telemetry (1,000 turns + snap)', fmtMs(ms), `turnsTotal=${snap.metrics.turnsTotal}`])
 
   const sample = '# Heading\n\n' + '这是一段用于测试分段与安全裁剪性能的示例文本。'.repeat(240)
   const t1 = performance.now()
   let chars = 0
   for (let i = 0; i < 100; i++) chars += boundedMarkdown(sample, 4000).length
-  results.push(['boundedMarkdown (100x)', fmtMs(performance.now() - t1), `${chars} chars; v2: 58.03ms`])
+  results.push(['boundedMarkdown (100x)', fmtMs(performance.now() - t1), `${chars} chars`])
 }
 
-console.log('dsh-channel-octo v3.0 vs v2.0 benchmark:')
+console.log(`${name} v${version} local benchmarks (Node ${process.version})`)
 for (const [label, value, note] of results) {
   console.log(`  - ${label.padEnd(32)} ${value.padStart(12)}  (${note})`)
 }
@@ -213,7 +201,7 @@ for (const rel of [
 ]) {
   try {
     const bytes = statSync(resolve(root, rel)).size
-    console.log(`  - ${rel.padEnd(28)} ${(bytes / 1024).toFixed(2).padStart(7)} KB (${bytes} bytes)`)
+    console.log(`  - ${rel.padEnd(28)} ${(bytes / 1024).toFixed(2).padStart(7)} KiB (${bytes} bytes)`)
   } catch {
     console.log(`  - ${rel.padEnd(28)} (not built yet)`)
   }
@@ -226,6 +214,5 @@ for (const f of srcFiles) {
   totalBytes += statSync(f).size
   totalLines += readFileSync(f, 'utf8').split('\n').length
 }
-console.log('\nSource footprint (src/ TS/TSX/CSS vs v2.0 JS):')
-console.log(`  - v3.0 src: ${srcFiles.length} files, ${totalLines} lines, ${(totalBytes / 1024).toFixed(1)} KB`)
-console.log('  - v2.0 src: 97 files, 21856 lines, 1200.7 KB (Backend 82 / 897.3 KB, Frontend 15 / 303.4 KB)')
+console.log('\nSource footprint (src/ TS/TSX/CSS):')
+console.log(`  - v${version} src: ${srcFiles.length} files, ${totalLines} lines, ${(totalBytes / 1024).toFixed(1)} KiB`)

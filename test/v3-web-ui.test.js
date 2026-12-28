@@ -453,6 +453,8 @@ describe('v3 web bundle & static hygiene', () => {
     assert.equal(entrySrc.includes('requestRejection'), false)
 
     assert.match(studioSrc, /^export function __loadStudio\(require\)\{/)
+    assert.ok(studioSrc.includes('保存为停用'), 'built Studio should serve its localized text directly as UTF-8')
+    assert.equal(studioSrc.includes('\uFFFD'), false, 'built Studio text must decode without replacement characters')
     assert.doesNotMatch(studioSrc, /from\s*["']react["']/)
     assert.match(studioSrc, /require\(["']react["']\)/)
     assert.equal(studioSrc.includes('react.production.min'), false)

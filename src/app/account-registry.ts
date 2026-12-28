@@ -51,7 +51,7 @@ export interface AccountRegistryServiceOptions {
   readonly defaultCwd?: string
   readonly now?: () => number
   readonly onServerChanged?: (server: ServerConfigRecord) => void
-  readonly onAccountChanged?: (entry: StoredAccountEntry, action: 'create' | 'update' | 'remove') => void
+  readonly onAccountChanged?: (entry: StoredAccountEntry, action: 'create' | 'update' | 'remove', tokenChanged?: boolean) => void
 }
 
 function generateSecretRef(): string {
@@ -94,7 +94,8 @@ export class AccountRegistryService {
   readonly #defaultCwd: string
   readonly #now: () => number
   readonly #onServerChanged: ((server: ServerConfigRecord) => void) | undefined
-  readonly #onAccountChanged: ((entry: StoredAccountEntry, action: 'create' | 'update' | 'remove') => void) | undefined
+  readonly #onAccountChanged: AccountRegistryServiceOptions['onAccountChanged']
+  readonly #inPlaceRotations = new Map<string, string | undefined>()
 
   constructor(options: AccountRegistryServiceOptions) {
     this.registry = options.registry
@@ -179,6 +180,8 @@ export class AccountRegistryService {
   async resolveToken(entry: StoredAccountEntry): Promise<string | undefined> {
     const ref = entry.account.secretRef
     if (!ref) return undefined
+    // A concurrent restart sees the committed value until the rotation wins.
+    if (this.#inPlaceRotations.has(ref)) return this.#inPlaceRotations.get(ref)
     const vault = getVault(this.#explicitCredentials, this.#ctx)
     if (!hasVault(vault)) return undefined
     const resolved = await vault.resolve(ref)
@@ -227,7 +230,8 @@ export class AccountRegistryService {
     if (accountId) {
       const existing = this.registry.getAccount(accountId)
       if (!existing) throw new AppError('account_not_found')
-      if (existing.account.botUid !== identity.botUid || existing.account.botKind !== identity.botKind) {
+      if (existing.account.botUid !== identity.botUid || existing.account.botKind !== identity.botKind
+        || existing.account.spaceId !== identity.spaceId) {
         throw new AppError('bot_identity_mismatch')
       }
     }
@@ -312,13 +316,6 @@ export class AccountRegistryService {
     }
     const patch = parsed.value.account
 
-    let secretRef = current.account.secretRef
-    if (patch.token !== undefined) {
-      await this.verifyToken(patch.token, accountId, signal)
-      secretRef = secretRef ?? generateSecretRef()
-      await this.#storeToken(secretRef, patch.token)
-    }
-
     const updatedRecord: AccountRecord = {
       ...current.account,
       ...(patch.label !== undefined ? { label: patch.label } : {}),
@@ -340,16 +337,52 @@ export class AccountRegistryService {
       ...(patch.groupCommands !== undefined ? { groupCommands: patch.groupCommands } : {}),
       ...(patch.allowFiles !== undefined ? { allowFiles: patch.allowFiles } : {}),
       ...(patch.autoTranscribeVoice !== undefined ? { autoTranscribeVoice: patch.autoTranscribeVoice } : {}),
-      ...(secretRef ? { secretRef } : {}),
     }
 
+    if (patch.token === undefined) {
+      const saved = this.#commitUpdate(current, updatedRecord)
+      this.#onAccountChanged?.(saved, 'update')
+      return saved
+    }
+
+    await this.verifyToken(patch.token, accountId, signal)
+    // Stage the replacement separately. Providers without unset require
+    // serialized, reversible updates to the existing key instead.
+    const previousRef = current.account.secretRef
+    const vault = getVault(this.#explicitCredentials, this.#ctx)
+    const inPlace = previousRef !== undefined && !vault?.unset
+    const secretRef = inPlace ? previousRef : generateSecretRef()
+    const previous = inPlace ? await this.resolveToken(current) : undefined
+    if (this.getEntry(accountId)?.revision !== current.revision || this.#inPlaceRotations.has(secretRef)) {
+      throw new AppError('account_changed')
+    }
+    let saved: StoredAccountEntry
+    if (inPlace) this.#inPlaceRotations.set(secretRef, previous)
     try {
-      const saved = this.registry.upsertAccount(updatedRecord, {
+      await this.#storeToken(secretRef, patch.token)
+      if (this.getEntry(accountId)?.revision !== current.revision) throw new AppError('account_changed')
+      saved = this.#commitUpdate(current, { ...updatedRecord, secretRef })
+    } catch (error) {
+      if (inPlace) {
+        await this.#storeToken(secretRef, previous ?? '')
+      } else {
+        await this.#unsetToken(secretRef).catch(() => {})
+      }
+      throw error
+    } finally {
+      if (inPlace) this.#inPlaceRotations.delete(secretRef)
+    }
+    this.#onAccountChanged?.(saved, 'update', true)
+    if (!inPlace) await this.#unsetToken(previousRef).catch(() => {})
+    return saved
+  }
+
+  #commitUpdate(current: StoredAccountEntry, updatedRecord: AccountRecord): StoredAccountEntry {
+    try {
+      return this.registry.upsertAccount(updatedRecord, {
         expectedRevision: current.revision,
         nowMs: this.#now(),
       })
-      this.#onAccountChanged?.(saved, 'update')
-      return saved
     } catch (error) {
       if ((error as { code?: string })?.code === 'account_changed') {
         throw new AppError('account_changed')

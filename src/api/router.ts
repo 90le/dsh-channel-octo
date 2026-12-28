@@ -417,18 +417,17 @@ function buildRoutes(
           app.overview(),
           assets.version(),
         ])
-        const version = app.overviewVersion ?? overview.version ?? 1
         const resolvedUiVersion = uiVersion !== 'dev' ? uiVersion : (overview.uiVersion || 'dev')
-        const etag = `"${resolvedUiVersion}-${version}"`
+        // Event versions can repeat after a restart, and telemetry expires without
+        // an event. Bind the validator to exactly the snapshot we are returning.
+        const body = JSON.stringify(redactSecrets({ ...overview, uiVersion: resolvedUiVersion }))
+        const digest = createHash('sha256').update(body).digest('hex').slice(0, 32)
+        const etag = `"${uiVersion}-${overview.version}-${digest}"`
         if (matchesIfNoneMatch(headerValue(req, 'if-none-match'), etag)) {
           sendNotModified(res, etag)
           return
         }
-        const safePayload = redactSecrets({
-          ...overview,
-          uiVersion: resolvedUiVersion,
-        })
-        sendJson(res, 200, safePayload, { ETag: etag })
+        sendText(res, 200, 'application/json; charset=utf-8', body, { ETag: etag })
       },
     },
     {
@@ -655,9 +654,17 @@ function buildRoutes(
       pattern: route(`/accounts/${ACCOUNT_ID_SEGMENT}/channels`),
       csrf: true,
       fallbackError: 'accounts_unavailable',
-      handler: ({ match, url }) => {
+      handler: async ({ match, url, res }) => {
         const fn = requireFn(app.listChannels?.bind(app), 'accounts_unavailable')
-        return fn(match[1]!, { refresh: url.searchParams.get('refresh') === '1' })
+        const controller = new AbortController()
+        const cancel = () => controller.abort()
+        res.once?.('close', cancel)
+        try {
+          if (res.destroyed) return
+          return await fn(match[1]!, { refresh: url.searchParams.get('refresh') === '1', signal: controller.signal })
+        } finally {
+          res.off?.('close', cancel)
+        }
       },
     },
     {
@@ -719,9 +726,15 @@ function buildRoutes(
       pattern: route(`/accounts/${ACCOUNT_ID_SEGMENT}/reviews`),
       csrf: true,
       fallbackError: 'reviews_unavailable',
-      handler: ({ match }) => {
+      handler: ({ match, url }) => {
         const fn = requireFn(app.listReviews?.bind(app), 'reviews_unavailable')
-        return fn(match[1]!)
+        const cursors = url.searchParams.getAll('beforeSeq')
+        if (!cursors.length) return fn(match[1]!)
+        const beforeSeq = Number(cursors[0])
+        if (cursors.length !== 1 || !REVIEW_SEQ_RE.test(cursors[0]!) || !Number.isSafeInteger(beforeSeq)) {
+          throw new GatewayError('invalid_review_seq')
+        }
+        return fn(match[1]!, { beforeSeq })
       },
     },
     {
@@ -930,7 +943,7 @@ export function createGatewayHandler(
 
       try {
         const result = await def.handler({ req, res, url, match, body })
-        if (def.raw) return
+        if (def.raw || res.destroyed || res.writableEnded) return
         sendJson(res, 200, def.redact === false ? result : redactSecrets(result))
       } catch (err) {
         if (res.writableEnded || res.destroyed) return

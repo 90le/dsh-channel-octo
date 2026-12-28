@@ -434,10 +434,19 @@ export class OctoClient {
       multipart = false,
       invalidResponseCode = 'invalid_api_response',
     } = options
+    signal?.throwIfAborted()
+    if (!Number.isInteger(timeout) || timeout < 0 || timeout > 2 ** 31 - 1) {
+      throw new OctoError('transport_or_invalid_response')
+    }
+    // The deadline owns only this request, including its response body. A
+    // completed request should not leave a live timer until the full timeout.
+    const deadline = new AbortController()
+    const cancel = () => deadline.abort(signal?.reason)
+    const timer = setTimeout(() => deadline.abort(new DOMException('Request timed out', 'TimeoutError')), timeout)
+    timer.unref()
+    signal?.addEventListener('abort', cancel, { once: true })
     try {
-      const requestSignal = signal
-        ? AbortSignal.any([signal, AbortSignal.timeout(timeout)])
-        : AbortSignal.timeout(timeout)
+      const requestSignal = deadline.signal
       const headers: Record<string, string> = {
         Connection: 'keep-alive',
         ...(body !== undefined && body !== null && !multipart ? { 'Content-Type': 'application/json' } : {}),
@@ -458,6 +467,7 @@ export class OctoClient {
         throw err
       }
       const result = await boundedJson(response)
+      requestSignal.throwIfAborted()
       if (
         isPlainObject(result)
         && (result['error'] != null
@@ -471,6 +481,9 @@ export class OctoClient {
       if (signal?.aborted) throw signal.reason
       if (error instanceof OctoError) throw error
       throw new OctoError('transport_or_invalid_response')
+    } finally {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', cancel)
     }
   }
 
@@ -484,15 +497,16 @@ export class OctoClient {
     }
     const query = new URLSearchParams({ space_id: spaceId }).toString()
     const path = `/v1/bot/groups?${query}`
-    const run = async (): Promise<GroupRow[]> => {
-      const data = await this.requestRaw(path, undefined, signal, { timeout: 5000 })
+    const run = async (active?: AbortSignal): Promise<GroupRow[]> => {
+      const data = await this.requestRaw(path, undefined, active, { timeout: 5000 })
+      active?.throwIfAborted()
       const rows = extractList<GroupRow>(data, 'groups')
       this.#groupsCache.set(cacheKey, rows)
       return rows
     }
     return bypassCache
-      ? run()
-      : this.#singleflight.do(`GET:${path}`, run)
+      ? run(signal)
+      : this.#singleflight.do(`GET:${path}`, run, signal)
   }
 
   async #cachedMembers(groupNo: string, signal?: AbortSignal, bypassCache = false): Promise<MemberRow[]> {
@@ -722,9 +736,8 @@ export class OctoClient {
     const address = job.channel_id ?? sender
     const bypass = options?.bypassCache === true
     const app = this.#token.startsWith('app_')
-    if (app && (type !== 1 || address !== sender || !validUid(sender) || sender.includes('@') || sender === config.botUid)) {
-      return false
-    }
+    // Recheck local policy for queued jobs and delivery, even if ingress already admitted the route.
+    if ((app && type !== 1) || !permitsRoute(config, sender, type, address)) return false
     if (type === 1) {
       if (config.senderPolicy !== 'octo' && !app) return true
       if (sender.includes('@')) return false
@@ -739,7 +752,8 @@ export class OctoClient {
         if (!isPlainObject(syncResult) || (syncResult['messages'] !== null && !Array.isArray(syncResult['messages']))) {
           throw new OctoError('invalid_access_response')
         }
-        let sourceId = decimalId(job.message_id)
+        const inboundId = decimalId(job.message_id)
+        let sourceId = inboundId
         if (!sourceId && typeof job.metadata === 'string') {
           try {
             const meta = JSON.parse(job.metadata) as unknown
@@ -752,7 +766,9 @@ export class OctoClient {
         }
         if (!sourceId || !this.#appMessageVerifier) return false
         try {
-          await this.#appMessageVerifier({ channel_id: sender, channel_type: 1 }, sender, sourceId, signal)
+          const source = await this.#appMessageVerifier({ channel_id: sender, channel_type: 1 }, sender, sourceId, signal)
+          // History can include both sides. Only the human may originate an inbound job.
+          if (inboundId && source.from_uid !== sender) return false
         } catch (error) {
           const code = isPlainObject(error) || error instanceof Error ? (error as { code?: string }).code : undefined
           if (code && ['api_permission_denied', 'api_not_found', 'message_unavailable', 'message_outside_channel'].includes(code)) {
@@ -884,14 +900,16 @@ export class OctoClient {
     if (config.botKind === 'app' || !config.spaceId || !this.#token.startsWith('bf_')) {
       return []
     }
+    signal?.throwIfAborted()
     const maxGroups = options.maxGroups ?? 30
     const cacheKey = `channels:${config.spaceId}:${maxGroups}`
     if (!options.bypassCache) {
       const hit = this.#channelsCache.get(cacheKey)
       if (hit) return hit
     }
-    const run = async (): Promise<ChannelSummary[]> => {
-      const data = await this.#cachedGroups(config.spaceId!, signal, options.bypassCache === true)
+    const run = async (active?: AbortSignal): Promise<ChannelSummary[]> => {
+      const data = await this.#cachedGroups(config.spaceId!, active, options.bypassCache === true)
+      active?.throwIfAborted()
       const groupIds: string[] = []
       const seen = new Set<string>()
       for (const row of data) {
@@ -903,58 +921,57 @@ export class OctoClient {
         if (groupIds.length >= maxGroups) break
       }
 
-      const summaries: ChannelSummary[] = []
-      for (let i = 0; i < groupIds.length; i += 5) {
-        const batch = groupIds.slice(i, i + 5)
-        const results = await Promise.allSettled(
-          batch.map(async (groupId) => {
-            const infoPath = `/v1/bot/groups/${encodeURIComponent(groupId)}`
-            const threadsQuery = new URLSearchParams({ page_index: '1', page_size: '20' }).toString()
-            const threadsPath = `${infoPath}/threads?${threadsQuery}`
-            const [infoRes, threadsRes] = await Promise.allSettled([
-              this.#singleflight.do(`GET:${infoPath}`, () => this.requestRaw(infoPath, undefined, signal, { timeout: 4000 })),
-              this.#singleflight.do(`GET:${threadsPath}`, () => this.requestRaw(threadsPath, undefined, signal, { timeout: 4000 })),
-            ])
-            let groupName = ''
-            if (infoRes.status === 'fulfilled' && isPlainObject(infoRes.value) && typeof infoRes.value['name'] === 'string') {
-              groupName = infoRes.value['name'].trim()
-              if (groupName) this.#rememberChannelName(2, groupId, groupName)
-            }
-            const groupEntry: ChannelSummary = {
-              channelType: 2,
-              channelId: groupId,
-              name: groupName || groupId,
+      // Each slot owns a pair of GETs. Refill the first free slot, but publish in directory order.
+      let next = 0
+      const pages: ChannelSummary[][] = []
+      const get = (path: string) => this.#singleflight.do(
+        `GET:${path}`, shared => this.requestRaw(path, undefined, shared, { timeout: 4000 }), active,
+      )
+      const worker = async () => {
+        while (next < groupIds.length) {
+          active?.throwIfAborted()
+          const index = next++
+          const groupId = groupIds[index]!
+          const infoPath = `/v1/bot/groups/${encodeURIComponent(groupId)}`
+          const [infoRes, threadsRes] = await Promise.allSettled([
+            get(infoPath),
+            get(`${infoPath}/threads?page_index=1&page_size=20`),
+          ])
+          active?.throwIfAborted()
+          const groupName = infoRes.status === 'fulfilled' && isPlainObject(infoRes.value) && typeof infoRes.value['name'] === 'string'
+            ? infoRes.value['name'].trim() : ''
+          const page: ChannelSummary[] = [{ channelType: 2, channelId: groupId, name: groupName, source: 'live' }]
+          pages[index] = page
+          if (threadsRes.status !== 'fulfilled' || !isPlainObject(threadsRes.value) || !Array.isArray(threadsRes.value['list'])) continue
+          for (const row of threadsRes.value['list']) {
+            if (!isPlainObject(row) || typeof row['channel_id'] !== 'string' || row['channel_type'] !== 5) continue
+            page.push({
+              channelType: 5,
+              channelId: row['channel_id'],
+              name: typeof row['name'] === 'string' ? row['name'].trim() : '',
+              groupId,
+              ...(groupName ? { groupName } : {}),
               source: 'live',
-            }
-            const topicEntries: ChannelSummary[] = []
-            if (threadsRes.status === 'fulfilled' && isPlainObject(threadsRes.value) && Array.isArray(threadsRes.value['list'])) {
-              for (const row of threadsRes.value['list']) {
-                if (!isPlainObject(row) || typeof row['channel_id'] !== 'string' || row['channel_type'] !== 5) continue
-                const name = typeof row['name'] === 'string' ? row['name'].trim() : ''
-                if (name) this.#rememberChannelName(5, row['channel_id'], name)
-                topicEntries.push({
-                  channelType: 5,
-                  channelId: row['channel_id'],
-                  name: name || row['channel_id'],
-                  groupId,
-                  ...(groupName ? { groupName } : {}),
-                  source: 'live',
-                })
-              }
-            }
-            return { groupEntry, topicEntries }
-          }),
-        )
-        for (const r of results) {
-          if (r.status === 'fulfilled') {
-            summaries.push(r.value.groupEntry, ...r.value.topicEntries)
+            })
           }
+        }
+      }
+      await Promise.all(Array.from({ length: Math.min(5, groupIds.length) }, worker))
+      active?.throwIfAborted()
+      const summaries: ChannelSummary[] = []
+      for (const page of pages) {
+        for (const item of page) {
+          if (item.name && (item.channelType === 2 || item.channelType === 5)
+            && this.#channelNames.get(`${item.channelType}:${item.channelId}`) !== item.name) {
+            this.#rememberChannelName(item.channelType, item.channelId, item.name)
+          }
+          summaries.push(item.name ? item : { ...item, name: item.channelId })
         }
       }
       this.#channelsCache.set(cacheKey, summaries)
       return summaries
     }
-    return options.bypassCache ? run() : this.#singleflight.do(`channels:${cacheKey}`, run)
+    return options.bypassCache ? run(signal) : this.#singleflight.do(`channels:${cacheKey}`, run, signal)
   }
 
   // --- Directory & Inbox ---
@@ -981,7 +998,7 @@ export class OctoClient {
   async #directoryParent(config: OctoBotConfig, group: string, signal?: AbortSignal, bypassCache = false): Promise<boolean> {
     if (!(await this.#directoryGroups(config, signal, bypassCache)).includes(group)) return false
     const path = `/v1/bot/groups/${encodeURIComponent(group)}`
-    const info = await this.#singleflight.do(`GET:${path}`, () => this.requestRaw(path, undefined, signal, { timeout: 5000 }))
+    const info = await this.#singleflight.do(`GET:${path}`, shared => this.requestRaw(path, undefined, shared, { timeout: 5000 }), signal)
     if (info === null) return false
     if (!isPlainObject(info) || info['group_no'] !== group || !Number.isInteger(info['status'])) {
       throw new OctoError('invalid_directory_response')
@@ -1016,7 +1033,7 @@ export class OctoClient {
   ): Promise<{ readonly routes: Array<{ readonly channel_type: 5; readonly channel_id: string }>; readonly nextPage: number | null }> {
     const query = new URLSearchParams({ page_index: String(page), page_size: String(size) }).toString()
     const path = `/v1/bot/groups/${encodeURIComponent(group)}/threads?${query}`
-    const data = await this.#singleflight.do(`GET:${path}`, () => this.requestRaw(path, undefined, signal, { timeout: 5000 }))
+    const data = await this.#singleflight.do(`GET:${path}`, shared => this.requestRaw(path, undefined, shared, { timeout: 5000 }), signal)
     const offset = (page - 1) * size
     if (
       !isPlainObject(data)
@@ -1714,5 +1731,16 @@ export function admit(event: unknown, config: OctoBotConfig): AdmittedMessage | 
     ...(parts ? { parts } : {}),
     ...(command.kind === 'command' && command.command ? { command: command.command } : {}),
     ...(command.kind === 'command' && command.arg !== undefined ? { commandArg: command.arg } : {}),
+  }
+}
+
+/** WS and event recovery must persist the same media indices and quote boundaries. */
+export function admittedJobMessage(admitted: AdmittedMessage) {
+  const { messageId, sender, text, channelType, channelId, ambient, messageSeq,
+    command, commandArg, quoteId, parts, directoryRecovery } = admitted
+  const attachments = admitted.attachments ?? (admitted.attachment ? [admitted.attachment] : undefined)
+  return {
+    messageId, sender, text, channelType, channelId, ambient, messageSeq,
+    metadata: { command, commandArg, quoteId, attachments, parts, directoryRecovery },
   }
 }

@@ -10,6 +10,7 @@ import type {
   DoctorReport,
   OctoCardHealth,
   ReviewListResponse,
+  ReviewListOptions,
   TelemetrySnapshot,
   UpgradeCheckResponse,
 } from '../contracts/index.ts'
@@ -202,12 +203,11 @@ export class OpsService {
     }
   }
 
-  listReviews(accountId: AccountId, options: { readonly limit?: number; readonly offset?: number } = {}): ReviewListResponse {
+  listReviews(accountId: AccountId, options: ReviewListOptions = {}): ReviewListResponse {
     const entry = this.#registry.getAccount(accountId)
     if (!entry) throw new AppError('account_not_found')
     const store = this.#getRuntimeStore(accountId)
-    const items = store ? store.listReviewJobs(options) : []
-    return { accountId, items }
+    return store ? { accountId, ...store.listReviewPage(options) } : { accountId, items: [] }
   }
 
   disposeReview(
@@ -243,7 +243,7 @@ export class OpsService {
       if (!res.ok) throw new AppError('review_not_found')
     }
 
-    const reviewCount = store.listReviewJobs({ limit: 200 }).length
+    const reviewCount = store.reviewCount()
     this.#getTelemetry(accountId)?.setReviewCount(reviewCount, this.#now())
     this.#onReviewChanged?.(accountId, reviewCount)
     return { ok: true, seq, action, reviewCount }
@@ -391,7 +391,8 @@ export class OpsService {
       try {
         this.#registry.backupAtomic(this.#backupDir, { prefix: 'registry', now: this.#now() })
       } catch {
-        // Individual account backup results are already captured.
+        // Account-level results alone cannot attest to a complete registry snapshot.
+        throw new AppError('upgrade_check_unavailable')
       }
     }
 

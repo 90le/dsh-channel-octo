@@ -49,6 +49,7 @@ export class BatchWriter {
   readonly #cardAcks = new Set<string>()
 
   #timer: ReturnType<typeof setTimeout> | undefined
+  #retryDelayMs = 0
   #flushCount = 0
   #closed = false
 
@@ -110,7 +111,7 @@ export class BatchWriter {
       } catch (error) {
         this.#onError?.(error)
       }
-    }, this.#flushIntervalMs)
+    }, Math.max(this.#flushIntervalMs, this.#retryDelayMs))
     this.#timer.unref?.()
   }
 
@@ -123,29 +124,45 @@ export class BatchWriter {
       return { inboxSeen: 0, navigationNames: 0, eventAcks: 0, cardAcks: 0 }
     }
 
-    const seen = [...this.#inboxSeen]
-    const navs = [...this.#navigationNames.values()]
-    const eventAcks = [...this.#eventAcks.values()]
-    const cardAcks = [...this.#cardAcks]
-
+    // All SQL here is synchronous. Keep the original queues until COMMIT so
+    // BEGIN, statement and COMMIT failures preserve the complete batch.
+    const stats: BatchFlushStats = {
+      inboxSeen: this.#inboxSeen.size,
+      navigationNames: this.#navigationNames.size,
+      eventAcks: this.#eventAcks.size,
+      cardAcks: this.#cardAcks.size,
+    }
+    try {
+      this.#writeBatch()
+    } catch (error) {
+      this.#retryDelayMs = Math.min(60_000, this.#retryDelayMs * 2 || 1000)
+      this.#schedule()
+      throw error
+    }
+    this.#retryDelayMs = 0
     this.#inboxSeen.clear()
     this.#navigationNames.clear()
     this.#eventAcks.clear()
     this.#cardAcks.clear()
+    this.#flushCount += 1
+    this.#onFlush?.(stats)
+    return stats
+  }
 
+  #writeBatch(): void {
     withTransaction(this.#db, () => {
-      if (seen.length > 0) {
+      if (this.#inboxSeen.size > 0) {
         const stmt = this.#stmts.get('INSERT OR IGNORE INTO inbox_seen(message_id) VALUES (?)')
-        for (const id of seen) stmt.run(id)
+        for (const id of this.#inboxSeen) stmt.run(id)
       }
-      if (navs.length > 0) {
+      if (this.#navigationNames.size > 0) {
         const stmt = this.#stmts.get(`
           INSERT INTO channel_navigation_names(channel_type, address, name) VALUES (?, ?, ?)
           ON CONFLICT(channel_type, address) DO UPDATE SET name = excluded.name WHERE name <> excluded.name
         `)
-        for (const entry of navs) stmt.run(entry.channelType, entry.address, entry.name)
+        for (const entry of this.#navigationNames.values()) stmt.run(entry.channelType, entry.address, entry.name)
       }
-      if (eventAcks.length > 0) {
+      if (this.#eventAcks.size > 0) {
         const ackedStmt = this.#stmts.get(
           'UPDATE message_event_acks SET acked = 1, attempt = 0, retry_ms = 0 WHERE event_id = ?',
         )
@@ -154,26 +171,16 @@ export class BatchWriter {
           SET retry_ms = ? + MIN(60000, 1000 * (1 << MIN(attempt, 6))), attempt = MIN(attempt + 1, 7)
           WHERE event_id = ? AND acked = 0
         `)
-        for (const upd of eventAcks) {
+        for (const upd of this.#eventAcks.values()) {
           if (upd.status === 'acked') ackedStmt.run(upd.eventId)
           else failedStmt.run(upd.nowMs, upd.eventId)
         }
       }
-      if (cardAcks.length > 0) {
+      if (this.#cardAcks.size > 0) {
         const stmt = this.#stmts.get('INSERT OR IGNORE INTO pending_card_acks(event_id) VALUES (?)')
-        for (const id of cardAcks) stmt.run(id)
+        for (const id of this.#cardAcks) stmt.run(id)
       }
     })
-
-    this.#flushCount += 1
-    const stats: BatchFlushStats = {
-      inboxSeen: seen.length,
-      navigationNames: navs.length,
-      eventAcks: eventAcks.length,
-      cardAcks: cardAcks.length,
-    }
-    this.#onFlush?.(stats)
-    return stats
   }
 
   close(): BatchFlushStats {

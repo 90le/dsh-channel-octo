@@ -11,6 +11,14 @@
 | `autoTranscribeVoice` (opt-in) | Supported (with `allowFiles: true`) | Not supported |
 | Progress cards, questions, approvals | Supported | Supported (DM) |
 
+## Incoming messages during a turn
+
+- **Queue** is the default. The route runs each request separately in order. Shared progress cards do not merge replies.
+- **Steer** accepts up to four plain-text follow-ups from the same sender and route. During an eligible model stream, the plugin first submits the revision to the native inbox, then cancels the obsolete generation and wakes the same agent. DSH opens a new turn in the same session. The Octo task, deadline, execution slot and progress card remain the same. Each input retains its own inbox ID, access check and read receipt. Confirmed inputs share the final reply receipt.
+- **Interruption boundaries**. Only a plugin-owned writer can be interrupted. A borrowed Web writer, a stream that has already finished, tools, child tasks, pending background jobs and unsupported host capabilities retain normal next-step steering. Actions already performed are never undone. The provider may omit usage for interrupted attempts.
+- Steering requires a running host turn with native steering support. Earlier queued work, a different sender, quotes, attachments, ambient messages and slash commands stay on their existing paths. Questions, approvals and `/stop` keep their dedicated handling. Inputs that cannot be steered before reservation stay queued.
+- A reserved message that cannot be confirmed goes to review with its turn. It must not be automatically sent again. Stopping before delivery stops the associated inputs together.
+
 ## Core v3.0.0 Features
 
 - **Progress cards & WAF resilience**: Three expansion modes (`collapsed` / `list` / `all`), concise running label (`正在处理`), SHA-256 frame fingerprint dedup, and WAF 403 elastic fallback (`compact → display → typing`). Official JSON 403s always fail closed.

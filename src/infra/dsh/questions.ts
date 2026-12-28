@@ -89,8 +89,8 @@ export interface QuestionBridgeApi {
 export interface QuestionBridgeStore {
   bindCard(binding: QuestionCardBinding): void
   finishQuestionCard(messageId: string, summary: string): void
-  questionFeedbackSent(messageId: string): void
-  unfinishedQuestionCards(): readonly QuestionCardBinding[]
+  questionFeedbackSent?(messageId: string): void
+  unfinishedQuestionCards?(): readonly QuestionCardBinding[]
 }
 
 export type QuestionCardSender = (
@@ -155,8 +155,16 @@ function splitSegments(text: string, maxChars: number): string[] {
   return out
 }
 
+function hasAccess(authorize: () => boolean): boolean {
+  try {
+    return authorize() === true
+  } catch {
+    return false
+  }
+}
+
 function checkAccess(authorize: () => boolean): void {
-  if (authorize() !== true) throw new Error('octo_access_denied')
+  if (!hasAccess(authorize)) throw new Error('octo_access_denied')
 }
 
 function parseAnswer(question: UserQuestionItem, input: string): UserQuestionAnswer {
@@ -239,7 +247,9 @@ function presentation(
  * interactive card fallback to plain text. Never supports deferred forms or OBO.
  */
 export class QuestionBridge {
-  current: ActiveQuestion | undefined
+  // One batch owns a scheduler lane until its last receipt finishes. Text
+  // replies have no session or question id, so a second owner would be ambiguous.
+  readonly #byRoute = new Map<string, ActiveQuestion>()
   #api: QuestionBridgeApi
   #store: QuestionBridgeStore
   #sendCard: QuestionCardSender | undefined
@@ -254,38 +264,56 @@ export class QuestionBridge {
     this.#timeoutMs = options.timeoutMs ?? DEFAULT_QUESTION_TIMEOUT_MS
   }
 
-  async closeCard(binding: QuestionCardBinding | undefined, summary: string, signal?: AbortSignal): Promise<void> {
-    if (!binding?.questionKey) return
+  /** Compatibility for callers with a single outstanding question. */
+  get current(): ActiveQuestion | undefined {
+    return this.#byRoute.size === 1 ? this.#byRoute.values().next().value : undefined
+  }
+
+  #canAnswer(current: ActiveQuestion): boolean {
+    const { channel_type, channel_id } = current.route
+    if (!current.ready || current.signal.aborted || this.#byRoute.get(`${channel_type}:${channel_id}`) !== current) return false
+    return hasAccess(current.authorize)
+  }
+
+  async closeCard(
+    binding: QuestionCardBinding | undefined,
+    summary: string,
+    signal?: AbortSignal,
+    authorize: () => boolean = () => true,
+  ): Promise<boolean> {
+    if (!binding?.questionKey) return false
     this.#store.finishQuestionCard(binding.messageId, summary)
-    if (signal?.aborted) return
+    if (signal?.aborted || !hasAccess(authorize)) return false
     try {
-      const title = binding.questionTitle
-        ?.replace('等待你的回答', '提问回执')
-        .replace('等待你的批准', '审批回执')
-        .replace('等待你审批方案', '方案审批回执') ?? '提问回执'
-      if (typeof this.#api.editProgress !== 'function') throw new Error('edit_unavailable')
-      await this.#api.editProgress(binding.route, binding.messageId, { title, text: summary }, undefined, false, signal ?? new AbortController().signal)
-      this.#store.questionFeedbackSent(binding.messageId)
-    } catch {
-      if (!signal?.aborted) {
+      const requestSignal = signal ?? new AbortController().signal
+      let edited = false
+      if (this.#api.editProgress) {
+        const title = binding.questionTitle
+          ?.replace('等待你的回答', '提问回执')
+          .replace('等待你的批准', '审批回执')
+          .replace('等待你审批方案', '方案审批回执') ?? '提问回执'
         try {
-          await this.#api.send(
-            binding.route.channel_id,
-            summary,
-            signal ?? new AbortController().signal,
-            binding.route.channel_type,
-            binding.messageId,
-          )
-          this.#store.questionFeedbackSent(binding.messageId)
-        } catch {
-          this.#log('question_feedback_unconfirmed')
+          await this.#api.editProgress(binding.route, binding.messageId, { title, text: summary }, undefined, false, requestSignal)
+          edited = true
+        } catch (error) {
+          // Only a definite capability failure permits switching to a second delivery.
+          if ((error as { code?: string })?.code !== 'card_profile_unavailable') throw error
         }
       }
+      if (!edited) {
+        if (requestSignal.aborted || !hasAccess(authorize)) return false
+        await this.#api.send(binding.route.channel_id, summary, requestSignal, binding.route.channel_type, binding.messageId)
+      }
+      this.#store.questionFeedbackSent?.(binding.messageId)
+      return true
+    } catch {
+      this.#log('question_feedback_unconfirmed')
+      return false
     }
   }
 
   async closeInterrupted(signal: AbortSignal): Promise<void> {
-    for (const binding of this.#store.unfinishedQuestionCards()) {
+    for (const binding of this.#store.unfinishedQuestionCards?.() ?? []) {
       if (signal.aborted) return
       await this.closeCard(
         binding,
@@ -304,8 +332,13 @@ export class QuestionBridge {
     authorize: () => boolean = () => true,
   ): Promise<{ answers: UserQuestionAnswer[] }> {
     checkAccess(authorize)
+    const route: QuestionRoute = {
+      channel_id: job.channel_id ?? job.sender,
+      channel_type: job.channel_type,
+    }
+    const routeId = `${route.channel_type}:${route.channel_id}`
     if (
-      this.current ||
+      this.#byRoute.has(routeId) ||
       !Array.isArray(questions) ||
       !questions.length ||
       questions.length > 8 ||
@@ -324,10 +357,10 @@ export class QuestionBridge {
 
     const answers: UserQuestionAnswer[] = []
     const batchSignal = AbortSignal.any([signal, AbortSignal.timeout(this.#timeoutMs)])
-    onWaiting(true)
     try {
       for (const [index, question] of questions.entries()) {
-        signal.throwIfAborted()
+        batchSignal.throwIfAborted()
+        checkAccess(authorize)
         let resolveAnswer!: (value: UserQuestionAnswer) => void
         let rejectAnswer!: (reason: unknown) => void
         const promise = new Promise<UserQuestionAnswer>((resolve, reject) => {
@@ -339,10 +372,6 @@ export class QuestionBridge {
         batchSignal.addEventListener('abort', onAbort, { once: true })
 
         const key = randomUUID()
-        const route: QuestionRoute = {
-          channel_id: job.channel_id ?? job.sender,
-          channel_type: job.channel_type,
-        }
         const active: ActiveQuestion = {
           key,
           question,
@@ -357,9 +386,10 @@ export class QuestionBridge {
           resolve: resolveAnswer,
           reject: rejectAnswer,
         }
-        this.current = active
+        this.#byRoute.set(routeId, active)
 
         try {
+          if (index === 0) onWaiting(true)
           const intent = normalizeIntent(question.intent)
           const rawDetail =
             (intent?.kind === 'approval' && localizedText(intent.display?.detail)) || question.detail || ''
@@ -450,39 +480,41 @@ export class QuestionBridge {
           }
 
           batchSignal.throwIfAborted()
+          checkAccess(authorize)
           active.ready = true
-          answers.push(await promise)
+          const answer = await promise
+          batchSignal.throwIfAborted()
+          checkAccess(authorize)
+          answers.push(answer)
         } finally {
           batchSignal.removeEventListener('abort', onAbort)
-          const finished = this.current
-          this.current = undefined
-          if (finished?.binding) {
+          active.ready = false
+          if (active.binding) {
             await this.closeCard(
-              finished.binding,
-              finished.summary ?? '本次提问已结束，未收到完整答案。请重新发起提问；旧卡片不能继续提交。',
+              active.binding,
+              active.summary ?? '本次提问已结束，未收到完整答案。请重新发起提问；旧卡片不能继续提交。',
               signal,
+              authorize,
             )
           }
         }
       }
+      signal.throwIfAborted()
+      checkAccess(authorize)
       return { answers }
     } finally {
+      this.#byRoute.delete(routeId)
       onWaiting(false)
     }
   }
 
   match(target: { sender: string; channelId: string; channelType: number }): ActiveQuestion | undefined {
-    const current = this.current
-    return current?.ready &&
-      target.sender === current.sender &&
-      target.channelId === current.route.channel_id &&
-      target.channelType === current.route.channel_type
-      ? current
-      : undefined
+    const current = this.#byRoute.get(`${target.channelType}:${target.channelId}`)
+    return current?.ready && !current.signal.aborted && target.sender === current.sender ? current : undefined
   }
 
   text(current: ActiveQuestion, input: string): boolean {
-    if (this.current !== current || !current.ready) return false
+    if (!this.#canAnswer(current)) return false
     current.ready = false
     const result = parseAnswer(current.question, input)
     current.summary =
@@ -494,30 +526,30 @@ export class QuestionBridge {
         : result.custom
           ? '自定义答案已记录。'
           : '已跳过。')
-    if (current.binding) this.#store.finishQuestionCard(current.binding.messageId, current.summary)
     current.resolve(result)
     return true
   }
 
   async rejectCard(current: ActiveQuestion): Promise<void> {
-    if (this.current !== current || !current.ready || current.signal.aborted) return
-    checkAccess(current.authorize)
-    if (current.binding) {
-      await this.closeCard(
-        current.binding,
-        '本次卡片答案格式无效，尚未提交。请按随后提示直接回复文字；仍在等待你的答案。',
-        current.signal,
-      )
-    }
+    if (!current.binding || !this.#canAnswer(current)) return
+    const binding = current.binding
+    current.binding = undefined
+    const acknowledged = await this.closeCard(
+      binding,
+      '本次卡片答案格式无效，尚未提交。请按随后提示直接回复文字；仍在等待你的答案。',
+      current.signal,
+      current.authorize,
+    )
+    if (!acknowledged) return
     const { text } = presentation(current.question, current.index, current.total)
     for (const segment of splitSegments(text, 1500)) {
-      checkAccess(current.authorize)
+      if (!this.#canAnswer(current)) return
       await this.#api.send(current.route.channel_id, segment, current.signal, current.route.channel_type)
     }
   }
 
   card(current: ActiveQuestion | undefined, key: string, choice?: string, action?: QuestionCardAction): boolean {
-    if (!current || current.key !== key || !current.ready || this.current !== current) return false
+    if (!current?.binding || current.key !== key || !this.#canAnswer(current)) return false
     const intent = normalizeIntent(current.question.intent)
     const isApproval = intent?.kind === 'approval'
 
@@ -572,7 +604,6 @@ export class QuestionBridge {
           (current.index + 1 < current.total ? '请继续回答下一张提问卡。' : '答案已提交，正在继续处理。') +
           '\n' +
           parts.join(' ')
-        if (current.binding) this.#store.finishQuestionCard(current.binding.messageId, current.summary)
         current.resolve(answer)
         return true
       }

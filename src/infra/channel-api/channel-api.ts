@@ -6,7 +6,7 @@
  * - Strict User Bot vs App Bot isolation
  * - Zero webhooks, zero OBO send, zero deferred forms
  */
-import type { BotKind } from '../../contracts/index.ts'
+import type { AccountRecord, BotKind } from '../../contracts/index.ts'
 import { apiErrorCode, isPlainObject, ruleScope, validBotIdentity, validUid } from '../octo/index.ts'
 import { cardOps } from './ops/cards.ts'
 import { groupOps, memberRows } from './ops/groups.ts'
@@ -60,7 +60,7 @@ export interface ChannelApiInit {
 
 export class ChannelApi {
   readonly #request: RequestFn
-  readonly #config: InternalChannelConfig
+  #config: InternalChannelConfig
   readonly #getOwnerUid: () => string | undefined
   readonly #verifyAccount: ChannelServices['verifyAccount']
   readonly #invalidateMembers: ((groupNo?: string) => void) | undefined
@@ -103,25 +103,38 @@ export class ChannelApi {
   }
 
   #services(): ChannelServices {
+    const config = this.#config
+    const isRevoked = () => this.#revoked || this.#config !== config
+    const guard = () => {
+      if (isRevoked()) fail('account_configuration_changed')
+    }
     return {
-      config: this.#config,
+      config,
       getOwnerUid: this.#getOwnerUid,
       request: this.#request,
       verifyAccount: this.#verifyAccount,
-      isRevoked: () => this.#revoked,
+      isRevoked,
       searchContinuations: this.#searchContinuations,
       invalidateMembers: this.#invalidateMembers,
       invalidateRules: this.#invalidateRules,
-      call: (path, body, signal, method, retainSendReceipt) =>
-        this.#call(path, body, signal, method, retainSendReceipt),
-      mutation: (path, body, signal, method) => this.#mutation(path, body, signal, method),
+      call: (path, body, signal, method, retainSendReceipt) => {
+        guard()
+        return this.#call(path, body, signal, method, retainSendReceipt)
+      },
+      mutation: (path, body, signal, method) => {
+        guard()
+        return this.#mutation(path, body, signal, method)
+      },
       resolveScope: (route) => this.#resolveScope(route),
       membership: (scope, signal) => this.#membership(scope, signal),
       access: (scope, sender, mutating, signal, strictRead) =>
         this.#access(scope, sender, mutating, signal, strictRead),
       principal: (target, signal) => this.#principal(target, signal),
       readRulesDoc: (path, signal) => this.#readRulesDoc(path, signal),
-      editRulesDoc: (path, content, signal, target) => this.#editRulesDoc(path, content, signal, target),
+      editRulesDoc: (path, content, signal, target) => {
+        guard()
+        return this.#editRulesDoc(path, content, signal, target)
+      },
       threadPath: (scope, args) => this.#threadPath(scope, args),
       parseThread: (raw, scope, selected) => this.#parseThread(raw, scope, selected),
       listThreads: (scope, page, size, signal) => this.#listThreads(scope, page, size, signal),
@@ -135,6 +148,31 @@ export class ChannelApi {
 
   revoke(): void {
     this.#revoked = true
+    this.#searchContinuations.clear()
+  }
+
+  /** Refresh policy without replacing the API instance held by already mounted tools. */
+  updatePolicy(account: AccountRecord): void {
+    const previous = this.#config
+    if (previous.botUid !== account.botUid || previous.spaceId !== account.spaceId || previous.botKind !== account.botKind) {
+      this.revoke()
+      return
+    }
+    const { senderPolicy, channelPolicy, mentionPolicy, allowFiles, allowedUids, allowedGroupIds, allowedThreadIds } = account
+    // Check every previous grant. Duplicate input must never mask a removed grant.
+    const unchanged = (ids: readonly string[], old: ReadonlySet<string>) => {
+      if (ids.length !== old.size) return false
+      for (const id of old) if (!ids.includes(id)) return false
+      return true
+    }
+    if (previous.senderPolicy === senderPolicy && previous.channelPolicy === channelPolicy
+      && previous.mentionPolicy === mentionPolicy && previous.allowFiles === allowFiles
+      && unchanged(allowedUids, previous.allowed) && unchanged(allowedGroupIds, previous.groups)
+      && unchanged(allowedThreadIds, previous.threads)) return
+    this.#config = {
+      ...previous, senderPolicy, channelPolicy, mentionPolicy, allowFiles,
+      allowed: new Set(allowedUids), groups: new Set(allowedGroupIds), threads: new Set(allowedThreadIds),
+    }
     this.#searchContinuations.clear()
   }
 
@@ -255,6 +293,7 @@ export class ChannelApi {
   ): Promise<unknown> {
     if (this.#revoked) fail('account_configuration_changed')
     if (signal.aborted) fail('aborted')
+    const config = this.#config
     let result: unknown
     try {
       result = await this.#request(path, body === undefined ? undefined : JSON.stringify(body), signal, { method })
@@ -262,7 +301,7 @@ export class ChannelApi {
       if (signal.aborted) fail('aborted')
       fail(apiErrorCode(error))
     }
-    if (signal.aborted || this.#revoked) {
+    if (signal.aborted || this.#revoked || config !== this.#config) {
       if (
         retainSendReceipt
         && isPlainObject(result)

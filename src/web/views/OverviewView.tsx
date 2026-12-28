@@ -9,7 +9,6 @@ import {
   Notice,
   Pill,
   SectionHeader,
-  StatCard,
   StepItem,
 } from '../components/Primitives.tsx'
 import { VirtualList } from '../components/VirtualList.tsx'
@@ -44,6 +43,7 @@ export interface OverviewViewProps {
   readonly ecoStatus?: EcoCliStatus
   readonly canManage: boolean
   readonly onNavigate: (tab: StudioTab) => void
+  readonly onGlobal: () => void
   readonly onAddBot: () => void
   readonly onOpenSession?: (sessionId: string) => void
   readonly getSessionTitle?: (sessionId: string) => string | undefined
@@ -57,16 +57,18 @@ export function OverviewView({
   ecoStatus,
   canManage,
   onNavigate,
+  onGlobal,
   onAddBot,
   onOpenSession,
   getSessionTitle,
 }: OverviewViewProps) {
   const step1Done = accounts.length > 0
-  const step2Done = accounts.some((a) => a.config !== null)
+  const step2Done = accounts.some((a) => a.status === 'online')
   const step3Done = ecoStatus?.available === true
-  const allReady = step1Done && step2Done && step3Done
+  const allReady = step2Done && accounts.some(a=>a.metrics.turnsSucceeded>0)
 
   const [guideOpen, setGuideOpen] = useState(!allReady)
+  const [copyFailed,setCopyFailed]=useState(false)
   const [copiedCmd, setCopiedCmd] = useState<string | null>(null)
 
   useEffect(() => {
@@ -75,9 +77,13 @@ export function OverviewView({
 
   const handleCopy = async (cmd: string) => {
     try {
-      await navigator.clipboard?.writeText(cmd)
+      if(!navigator.clipboard) throw new Error('unavailable')
+      await navigator.clipboard.writeText(cmd)
+      setCopyFailed(false)
     } catch {
-      // Clipboard may be unavailable in restricted contexts; still give transient feedback.
+      setCopyFailed(true)
+      setCopiedCmd(null)
+      return
     }
     setCopiedCmd(cmd)
     window.setTimeout(() => {
@@ -85,50 +91,11 @@ export function OverviewView({
     }, 1500)
   }
 
-  const speedLabel = kpis.avgTtftMs !== null ? `${kpis.avgTtftMs} ms` : '—'
-  const speedSub = kpis.p95TtftMs !== null
-    ? t('kpiSpeedSub', { p95: `${kpis.p95TtftMs} ms` })
-    : t('kpiSpeedEmpty')
-
   return (
     <div className="dsho-v3-view">
-      {/* Real 24h KPI grid */}
-      <div className="dsho-v3-kpi-grid">
-        <StatCard
-          label={t('kpiBots')}
-          value={kpis.onlineBots}
-          sub={t('kpiBotsSub', { total: kpis.totalBots })}
-          tone={kpis.onlineBots > 0 ? 'good' : 'neutral'}
-          onClick={() => onNavigate('bots')}
-        />
-        <StatCard
-          label={t('kpiTurns')}
-          value={kpis.turnsTotal}
-          sub={t('kpiTurnsSub')}
-          tone="accent"
-        />
-        <StatCard
-          label={t('kpiActive')}
-          value={kpis.activeTurns}
-          sub={t('kpiActiveSub')}
-          tone={kpis.activeTurns > 0 ? 'accent' : 'neutral'}
-        />
-        <StatCard
-          label={t('kpiSpeed')}
-          value={speedLabel}
-          sub={speedSub}
-        />
-        <StatCard
-          label={t('kpiReviews')}
-          value={kpis.reviewCount}
-          sub={kpis.reviewCount > 0 ? t('kpiReviewsSub') : t('kpiReviewsOk')}
-          tone={kpis.reviewCount > 0 ? 'warn' : 'good'}
-          onClick={() => onNavigate('ops')}
-        />
-      </div>
-
+      {step1Done && !allReady && <Notice tone="info">{step2Done?t('noDelivery'):t('healthOnly')}</Notice>}
       {/* Collapsible 3-step onboarding checklist */}
-      <section className="dsho-v3-card">
+      {!step1Done && <section className="dsho-v3-card">
         <SectionHeader
           title={allReady ? t('guideAllReady') : t('guideTitle')}
           subtitle={t('guideSub')}
@@ -172,15 +139,20 @@ export function OverviewView({
                   : t('step3Desc')
               }
               action={!step3Done && (
-                <Button size="sm" onClick={() => onNavigate('ops')}>
+                <Button size="sm" onClick={onGlobal}>
                   {t('step3Action')}
                 </Button>
               )}
             />
           </div>
         )}
-      </section>
+      </section>}
 
+      {step1Done&&<div className="dsho-v3-row">
+        <Pill>{t('mActive')} · {kpis.activeTurns}</Pill>
+        <Pill>{t('mAvgTtft')} · {kpis.avgTtftMs===null?'—':kpis.avgTtftMs+' ms'}</Pill>
+        <Pill>{t('mP95Ttft')} · {kpis.p95TtftMs===null?'—':kpis.p95TtftMs+' ms'}</Pill>
+      </div>}
       {/* Quick actions */}
       <section className="dsho-v3-card">
         <SectionHeader title={t('quickActions')} />
@@ -191,7 +163,7 @@ export function OverviewView({
             </Button>
           )}
           <Button onClick={() => onNavigate('proactive')}>{t('quickPush')}</Button>
-          <Button onClick={() => onNavigate('ops')}>{t('quickEco')}</Button>
+          <Button onClick={onGlobal}>{t('quickEco')}</Button>
           <Button onClick={() => onNavigate('ops')}>{t('quickDoctor')}</Button>
         </div>
       </section>
@@ -266,7 +238,7 @@ export function OverviewView({
         <SectionHeader
           title={t('cmdCheatTitle')}
           subtitle={t('cmdCheatSub')}
-          actions={copiedCmd && <Notice tone="good">{t('copied')}: {copiedCmd}</Notice>}
+          actions={copyFailed?<Notice tone="warn">{t('copyFailed')}</Notice>:copiedCmd && <Notice tone="good">{t('copied')}: {copiedCmd}</Notice>}
         />
         <div className="dsho-v3-cmd-grid">
           {SLASH_COMMANDS.map((item) => (

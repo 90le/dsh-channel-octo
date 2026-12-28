@@ -94,10 +94,7 @@ export function apply(ctx: DshRuntimeServices, settings: PluginSettings = {}): v
   })
 
   ctx.effect?.(() => {
-    const boot = supervisor.start()
-    return async () => {
-      await boot.catch(() => {})
-      await supervisor.stop(CLOSE_DEADLINE_MS)
-    }
+    void supervisor.start().catch(() => logger.info('account_start_failed'))
+    return () => supervisor.stop(CLOSE_DEADLINE_MS)
   }, 'dsh-channel-octo.accounts')
 }

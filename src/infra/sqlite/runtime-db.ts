@@ -18,18 +18,22 @@ import { randomUUID } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { REVIEW_COUNT_CAP } from '../../contracts/review-limit.ts'
 import type {
   ChannelOverride,
   ChannelSummary,
   ChannelType,
   JobState,
   ReviewJob,
+  ReviewListOptions,
 } from '../../contracts/index.ts'
 import {
   UNEXECUTED_REVIEW_ISSUES,
+  conversationKey,
   isDecimalInt64,
   isDirectoryGroup,
   isValidChannelId,
+  isValidChannelType,
   redactSecrets,
   validateChannelOverride,
 } from '../../core/index.ts'
@@ -40,6 +44,7 @@ import { StatementRegistry, configureWalPragmas, withTransaction } from './state
 export const RUNTIME_SCHEMA_VERSION = '3.0.0'
 
 export interface JobRow {
+  readonly following?: readonly number[]
   seq: number
   message_id: string
   event_id: string
@@ -71,6 +76,10 @@ export interface AddJobMessage {
   readonly messageSeq?: number
   readonly metadata?: Record<string, unknown> | null
 }
+
+export type RecoveredEvent =
+  | { readonly id: string; readonly kind: 'message'; readonly messageId: string; readonly job?: AddJobMessage }
+  | { readonly id: string; readonly kind: 'card' | 'ignored' }
 
 export interface InboxRouteRow {
   channel_type: ChannelType
@@ -117,21 +126,19 @@ function sanitizeReason(reason: unknown, fallback: string): string {
   return cleaned || fallback
 }
 
-function isRequeueEligible(row: {
-  state: string
-  attempts: number
-  result_id: string | null
-  issue: string | null
-  input: string
-}): { eligible: boolean; reason: string } {
+function isRequeueEligible(
+  row: Pick<JobRow, 'state' | 'attempts' | 'issue'>,
+  hasInput: boolean,
+  hasResultId: boolean,
+): { eligible: boolean; reason: string } {
   if (row.state !== 'review') return { eligible: false, reason: 'not_in_review' }
-  if (row.result_id !== null && row.result_id !== '') return { eligible: false, reason: 'already_sent' }
+  if (hasResultId) return { eligible: false, reason: 'already_sent' }
   if ((row.attempts ?? 0) > 0) return { eligible: false, reason: 'already_attempted' }
   const baseIssue = row.issue ? row.issue.split(':')[0]!.trim() : ''
   if (!baseIssue || !UNEXECUTED_REVIEW_ISSUES.has(baseIssue)) {
     return { eligible: false, reason: 'ambiguous_or_executed_issue' }
   }
-  if (typeof row.input !== 'string' || row.input.length === 0) {
+  if (!hasInput) {
     return { eligible: false, reason: 'missing_input' }
   }
   return { eligible: true, reason: 'explicitly_unexecuted' }
@@ -183,7 +190,8 @@ export class RuntimeDb {
         sender TEXT PRIMARY KEY,
         session_id TEXT NOT NULL,
         created INTEGER NOT NULL DEFAULT 0,
-        last_ms INTEGER NOT NULL DEFAULT 0
+        last_ms INTEGER NOT NULL DEFAULT 0,
+        history_after_seq INTEGER
       );
 
       CREATE TABLE IF NOT EXISTS conversation_history (
@@ -223,9 +231,6 @@ export class RuntimeDb {
       );
 
       CREATE INDEX IF NOT EXISTS jobs_by_session ON jobs(session_id, seq);
-      CREATE INDEX IF NOT EXISTS jobs_by_route
-        ON jobs(channel_type, COALESCE(channel_id, sender), seq)
-        WHERE state IN ('queued', 'ready', 'running', 'sending');
       CREATE INDEX IF NOT EXISTS jobs_route_history
         ON jobs(channel_type, COALESCE(channel_id, sender), seq);
       CREATE INDEX IF NOT EXISTS jobs_route_order
@@ -338,6 +343,18 @@ export class RuntimeDb {
     if (!bound || bound.identity !== this.identity) {
       throw new Error('state_bound_to_another_bot')
     }
+    if (!this.db.prepare("SELECT 1 FROM pragma_table_info('conversations') WHERE name='history_after_seq'").get()) {
+      this.db.exec('ALTER TABLE conversations ADD COLUMN history_after_seq INTEGER')
+    }
+
+    // jobs_route_order already covers the active route prefix. Only retire
+    // the exact old index we shipped, after verifying database ownership.
+    const legacy = this.db.prepare("SELECT sql FROM sqlite_schema WHERE type='index' AND name='jobs_by_route'")
+      .get()?.['sql']
+    if (typeof legacy === 'string' && legacy.replace(/\s+/g, ' ') ===
+      "CREATE INDEX jobs_by_route ON jobs(channel_type, COALESCE(channel_id, sender), seq) WHERE state IN ('queued', 'ready', 'running', 'sending')") {
+      this.db.exec('DROP INDEX IF EXISTS jobs_by_route')
+    }
 
     this.stmts.run(
       'INSERT OR IGNORE INTO schema_version(id, version, applied_ms) VALUES (1, ?, ?)',
@@ -346,18 +363,30 @@ export class RuntimeDb {
     )
     this.stmts.run('INSERT OR IGNORE INTO event_recovery(id, started_at) VALUES (1, 0)')
     this.stmts.run('INSERT OR IGNORE INTO directory_recovery(id) VALUES (1)')
+    // A synchronous question cannot survive its waiting DSH turn. Preserve
+    // unrelated bindings, including legacy rows that do not contain JSON.
+    this.db.exec(`
+      DELETE FROM card_bindings
+       WHERE CASE WHEN json_valid(binding) THEN json_type(binding, '$.questionKey') = 'text' ELSE 0 END
+    `)
     // Move any in-flight jobs from a crashed process into review (no silent replay!).
     this.db.exec("UPDATE jobs SET state = 'review', issue = 'interrupted_' || state WHERE state IN ('running', 'sending')")
   }
 
   // ---- Conversations & sessions ----
 
-  session(sender: string, idleMinutes = 0, now = Date.now(), rotate = false): { session_id: string; created: number } {
+  session(sender: string, idleMinutes = 0, now = Date.now(), rotate = false, resetSeq?: number): {
+    session_id: string; created: number; historyAfterSeq?: number
+  } {
     return withTransaction(this.db, () => {
-      const row = this.stmts.getRow<{ session_id: string; created: number; last_ms: number }>(
-        'SELECT session_id, created, last_ms FROM conversations WHERE sender = ?',
+      const row = this.stmts.getRow<{ session_id: string; created: number; last_ms: number; history_after_seq: number | null }>(
+        'SELECT session_id, created, last_ms, history_after_seq FROM conversations WHERE sender = ?',
         sender,
       )
+      // A host session rotation must not erase an earlier explicit IM reset.
+      // Zero denotes a reset without a trustworthy upstream sequence number.
+      const floor = resetSeq ?? row?.history_after_seq ?? null
+      const boundary = floor === null ? undefined : { historyAfterSeq: floor }
       if (!row || rotate || (idleMinutes > 0 && row.last_ms > 0 && now - row.last_ms >= idleMinutes * 60_000)) {
         const fresh = `session-${randomUUID()}`
         if (row && row.created) {
@@ -369,16 +398,18 @@ export class RuntimeDb {
           )
         }
         this.stmts.run(
-          `INSERT INTO conversations(sender, session_id, created, last_ms) VALUES (?, ?, 0, ?)
-           ON CONFLICT(sender) DO UPDATE SET session_id = excluded.session_id, created = 0, last_ms = excluded.last_ms`,
+          `INSERT INTO conversations(sender, session_id, created, last_ms, history_after_seq) VALUES (?, ?, 0, ?, ?)
+           ON CONFLICT(sender) DO UPDATE SET session_id = excluded.session_id, created = 0, last_ms = excluded.last_ms,
+             history_after_seq = excluded.history_after_seq`,
           sender,
           fresh,
           now,
+          floor,
         )
-        return { session_id: fresh, created: 0 }
+        return { session_id: fresh, created: 0, ...boundary }
       }
       this.stmts.run('UPDATE conversations SET last_ms = ? WHERE sender = ?', now, sender)
-      return { session_id: row.session_id, created: row.created }
+      return { session_id: row.session_id, created: row.created, ...boundary }
     })
   }
 
@@ -420,6 +451,14 @@ export class RuntimeDb {
     withTransaction(this.db, () => {
       this.stmts.run('DELETE FROM conversations WHERE session_id = ?', sessionId)
       this.stmts.run('DELETE FROM conversation_history WHERE session_id = ?', sessionId)
+      // Mark one receipt, not every historical row. A confirmed host deletion
+      // must be distinguishable from a missing binding during future backfills.
+      this.stmts.run(
+        `UPDATE jobs SET issue = 'session_removed' WHERE seq = (
+           SELECT seq FROM jobs WHERE session_id = ? AND state = 'sent' ORDER BY seq DESC LIMIT 1
+         )`,
+        sessionId,
+      )
       this.stmts.run(
         "UPDATE jobs SET state = 'review', issue = 'session_missing', input = '', reply = NULL, metadata = NULL WHERE session_id = ? AND state = 'ready'",
         sessionId,
@@ -427,15 +466,30 @@ export class RuntimeDb {
     })
   }
 
+  static readonly #sessionRoutesSql = `
+    SELECT id, route, MAX(updatedAt) AS updatedAt FROM (
+      SELECT session_id AS id, sender AS route, last_ms AS updatedAt FROM conversations WHERE created = 1
+      UNION ALL
+      SELECT session_id AS id, sender AS route, last_ms AS updatedAt FROM conversation_history
+    )
+    GROUP BY id`
+
   sessionRoutes(): Array<{ id: string; route: string; updatedAt: number }> {
-    return this.stmts.allRows<{ id: string; route: string; updatedAt: number }>(
-      `SELECT id, route, MAX(updatedAt) AS updatedAt FROM (
-         SELECT session_id AS id, sender AS route, last_ms AS updatedAt FROM conversations WHERE created = 1
-         UNION ALL
-         SELECT session_id AS id, sender AS route, last_ms AS updatedAt FROM conversation_history
+    return this.stmts.allRows(`${RuntimeDb.#sessionRoutesSql} ORDER BY updatedAt DESC`)
+  }
+
+  overviewSessionRoutes(): Array<{
+    id: string; route: string; updatedAt: number; state: JobState | null; issue: string | null
+  }> {
+    // Bound the set before looking up each last job via jobs_by_session.
+    // Keep the existing descending ID order for equal timestamps at the cutoff.
+    return this.stmts.allRows(
+      `WITH recent AS (${RuntimeDb.#sessionRoutesSql} ORDER BY updatedAt DESC, id DESC LIMIT 200)
+       SELECT r.id, r.route, r.updatedAt, j.state, j.issue
+       FROM recent r LEFT JOIN jobs j ON j.seq = (
+         SELECT seq FROM jobs WHERE session_id = r.id AND r.id != '' ORDER BY seq DESC LIMIT 1
        )
-       GROUP BY id
-       ORDER BY updatedAt DESC`,
+       ORDER BY r.updatedAt DESC, r.id DESC`,
     )
   }
 
@@ -457,12 +511,72 @@ export class RuntimeDb {
     return map
   }
 
-  /**
-   * One-shot idempotent backfill: restore any `sent` jobs whose `session_id`
-   * was previously forgotten by premature `api-session/removed` events.
-   */
+  #sentSessionSource(sessionId: string): { channel_type: ChannelType; address: string } | undefined {
+    const rows = this.stmts.allRows<{ channel_type: ChannelType; address: string }>(
+      `SELECT DISTINCT channel_type, COALESCE(channel_id, sender) AS address FROM jobs
+       WHERE session_id = ? AND state = 'sent'
+         AND NOT EXISTS (SELECT 1 FROM jobs WHERE session_id = ? AND issue = 'session_removed')
+       LIMIT 2`,
+      sessionId, sessionId,
+    )
+    const source = rows[0]
+    if (rows.length !== 1 || !source || !isValidChannelType(source.channel_type) || !isValidChannelId(source.address)) return undefined
+    return source
+  }
+
+  #restoreSession(key: string, sessionId: string, lastMs: number, mayActivate: boolean): void {
+    const active = mayActivate && this.stmts.run(
+      `INSERT INTO conversations(sender, session_id, created, last_ms) VALUES (?, ?, 1, ?)
+       ON CONFLICT(sender) DO UPDATE SET created = 1
+       WHERE conversations.session_id = excluded.session_id AND conversations.created = 0`,
+      key, sessionId, lastMs,
+    ).changes
+    if (!active) {
+      this.stmts.run('INSERT INTO conversation_history(sender, session_id, last_ms) VALUES (?, ?, ?)', key, sessionId, lastMs)
+    }
+  }
+
+  // Older backfills wrote type:address in addition to the native conversation
+  // key. A raw DM uid can have the very same shape. Only a delivered job can
+  // establish the source route, and an existing native binding always wins.
+  #reconcileSessionKeys(): Set<string> {
+    type Binding = { sender: string; session_id: string; last_ms: number; active: number }
+    const known = new Set<string>()
+    const aliases: Binding[] = []
+    const bindings = this.stmts.get(`
+      SELECT sender, session_id, last_ms, 1 AS active FROM conversations WHERE created = 1
+      UNION ALL SELECT sender, session_id, last_ms, 0 AS active FROM conversation_history
+    `)
+    for (const raw of bindings.iterate()) {
+      const row = raw as Binding
+      if (/^[125]:/.test(row.sender)) aliases.push(row)
+      else known.add(row.session_id)
+    }
+    for (const row of aliases) {
+      const job = this.#sentSessionSource(row.session_id)
+      if (!job || (row.sender !== `${job.channel_type}:${job.address}`
+        && !(job.channel_type === 1 && row.sender === job.address))) {
+        known.add(row.session_id)
+        continue
+      }
+      const key = conversationKey(job.channel_type, job.address)
+      if (key === row.sender) {
+        known.add(row.session_id)
+        continue
+      }
+      this.stmts.run('DELETE FROM conversations WHERE sender = ? AND session_id = ? AND created = 1', row.sender, row.session_id)
+      this.stmts.run('DELETE FROM conversation_history WHERE sender = ? AND session_id = ?', row.sender, row.session_id)
+      if (known.has(row.session_id)) continue
+      this.#restoreSession(key, row.session_id, row.last_ms, row.active === 1)
+      known.add(row.session_id)
+    }
+    return known
+  }
+
+  /** Restore missing sent sessions without overwriting /new or reviving history. */
   backfillSentSessions(): number {
     return withTransaction(this.db, () => {
+      const known = this.#reconcileSessionKeys()
       const rows = this.stmts.allRows<{
         session_id: string
         channel_type: ChannelType
@@ -475,55 +589,21 @@ export class RuntimeDb {
          WHERE state = 'sent' AND session_id IS NOT NULL AND session_id != ''
          ORDER BY seq DESC`,
       )
-      const known = new Set(this.knownSessions())
       let restored = 0
-      const latestByRoute = new Map<string, { session_id: string; last_ms: number }>()
+      const seenRoutes = new Set<string>()
       for (const row of rows) {
-        const route = `${row.channel_type}:${row.channel_id ?? row.sender}`
-        if (!latestByRoute.has(route)) {
-          latestByRoute.set(route, { session_id: row.session_id, last_ms: row.received_ms || Date.now() })
-          continue
-        }
+        const address = row.channel_id ?? row.sender
+        const route = `${row.channel_type}:${address}`
+        const latest = !seenRoutes.has(route)
+        if (latest) seenRoutes.add(route)
         if (known.has(row.session_id)) continue
         known.add(row.session_id)
-        this.stmts.run(
-          'INSERT INTO conversation_history(sender, session_id, last_ms) VALUES (?, ?, ?)',
-          route,
-          row.session_id,
-          row.received_ms || Date.now(),
-        )
+        // A previously collided session must not be assigned to a route by
+        // whichever job happened to finish last. Keep its job history intact.
+        if (!this.#sentSessionSource(row.session_id)) continue
+        const key = conversationKey(row.channel_type, address)
+        this.#restoreSession(key, row.session_id, row.received_ms || Date.now(), latest)
         restored += 1
-      }
-      for (const [route, latest] of latestByRoute) {
-        const active = this.stmts.getRow<{ session_id: string; created: number }>(
-          'SELECT session_id, created FROM conversations WHERE sender = ?',
-          route,
-        )
-        if (!active) {
-          this.stmts.run(
-            'INSERT INTO conversations(sender, session_id, created, last_ms) VALUES (?, ?, 1, ?)',
-            route,
-            latest.session_id,
-            latest.last_ms,
-          )
-          restored += 1
-        } else if (active.session_id === latest.session_id && active.created === 0) {
-          this.stmts.run(
-            'UPDATE conversations SET created = 1 WHERE sender = ? AND session_id = ?',
-            route,
-            latest.session_id,
-          )
-          restored += 1
-        } else if (active.session_id !== latest.session_id && !known.has(latest.session_id)) {
-          known.add(latest.session_id)
-          this.stmts.run(
-            'INSERT INTO conversation_history(sender, session_id, last_ms) VALUES (?, ?, ?)',
-            route,
-            latest.session_id,
-            latest.last_ms,
-          )
-          restored += 1
-        }
       }
       return restored
     })
@@ -549,11 +629,23 @@ export class RuntimeDb {
     })
   }
 
+  navigationName(channelType: ChannelType, address: string): string | undefined {
+    return this.stmts.getRow<{ name: string }>(
+      'SELECT name FROM channel_navigation_names WHERE channel_type = ? AND address = ?',
+      channelType, address,
+    )?.name
+  }
+
   navigationNamesMap(): Map<string, string> {
-    const rows = this.stmts.allRows<{ channel_type: number; address: string; name: string }>(
-      'SELECT channel_type, address, name FROM channel_navigation_names',
-    )
-    return new Map(rows.map((r) => [`${r.channel_type}:${r.address}`, r.name]))
+    // Ask SQLite for Map entries directly instead of allocating objects and a
+    // second array of pairs. Restore the shared statement's default row mode.
+    const pairs = this.stmts.get("SELECT channel_type || ':' || address AS route, name FROM channel_navigation_names")
+    pairs.setReturnArrays(true)
+    try {
+      return new Map(pairs.all() as unknown as [string, string][])
+    } finally {
+      pairs.setReturnArrays(false)
+    }
   }
 
   navigationChannelSummaries(): ChannelSummary[] {
@@ -652,14 +744,31 @@ export class RuntimeDb {
     return { inserted, seq: inserted ? Number(res.lastInsertRowid) : null }
   }
 
+  // Read at most two successors and one overflow marker on the existing route index.
+  // Recovery batches can already be queued before the runner observes its first turn.
+  dispatchJob(seq: number): JobRow | null {
+    const row = this.stmts.getRow<JobRow & { successors: string | null }>(
+      `SELECT j.*, CASE WHEN j.channel_type = 1 AND j.state = 'queued' THEN (
+         SELECT json_group_array(seq) FROM (
+           SELECT q.seq FROM jobs q
+           WHERE q.channel_type = j.channel_type AND COALESCE(q.channel_id, q.sender) = COALESCE(j.channel_id, j.sender)
+             AND q.state IN ('queued','ready','running','sending')
+             AND (q.route_order, q.seq) > (j.route_order, j.seq)
+           ORDER BY q.route_order, q.seq LIMIT 3
+         )
+       ) END AS successors FROM jobs j WHERE j.seq = ?`, seq,
+    )
+    if (!row || !row.successors || row.successors === '[]') return row ?? null
+    return { ...row, following: JSON.parse(row.successors) as number[] }
+  }
+
   getJob(seq: number): JobRow | null {
     return this.stmts.getRow<JobRow>('SELECT * FROM jobs WHERE seq = ?', seq) ?? null
   }
 
-  nextDueJob(nowMs: number, busyRoutes: readonly [ChannelType, string][] = []): JobRow | null {
-    const busyJson = JSON.stringify(busyRoutes)
-    return this.stmts.getRow<JobRow>(
-      `SELECT j.* FROM jobs j
+  // One ordering defines both due work and future wake-ups. The scheduler
+  // only needs routing metadata; the runner rereads the current row after dispatch.
+  static readonly #headSql = `FROM jobs j
        WHERE j.state IN ('queued', 'ready') AND j.next_ms <= ?
          AND NOT EXISTS (
            SELECT 1 FROM json_each(?) lane
@@ -679,75 +788,92 @@ export class RuntimeDb {
              AND (prior.route_order < j.route_order OR (prior.route_order = j.route_order AND prior.seq < j.seq))
              AND prior.state IN ('queued', 'ready', 'running', 'sending')
          )
-       ORDER BY j.next_ms ASC, j.seq ASC LIMIT 1`,
-      nowMs,
-      busyJson,
+       ORDER BY j.next_ms ASC, j.seq ASC LIMIT 1`
+
+  nextDueJob(nowMs: number, busyRoutes: readonly [ChannelType, string][] = []): JobRow | null {
+    return this.stmts.getRow<JobRow>(
+      `SELECT j.* ${RuntimeDb.#headSql}`, nowMs, JSON.stringify(busyRoutes),
     ) ?? null
   }
 
-  /**
-   * Returns the earliest future `next_ms` among runnable (unblocked, non-busy-lane)
-   * pending jobs, or `null` when idle so the scheduler runs 0 SQL queries/sec.
-   */
+  nextScheduledJob(busyRoutes: readonly [ChannelType, string][] = []) {
+    return this.stmts.getRow<Pick<JobRow, 'seq' | 'channel_type' | 'channel_id' | 'sender' | 'next_ms'>>(
+      `SELECT j.seq, j.channel_type, j.channel_id, j.sender, j.next_ms ${RuntimeDb.#headSql}`,
+      Number.MAX_SAFE_INTEGER, JSON.stringify(busyRoutes),
+    ) ?? null
+  }
+
   nextScheduledAt(busyRoutes: readonly [ChannelType, string][] = []): number | null {
-    const busyJson = JSON.stringify(busyRoutes)
-    const row = this.stmts.getRow<{ next_at: number | null }>(
-      `SELECT MIN(j.next_ms) AS next_at FROM jobs j
-       WHERE j.state IN ('queued', 'ready')
-         AND NOT EXISTS (
-           SELECT 1 FROM json_each(?) lane
-           WHERE json_extract(lane.value, '$[0]') = j.channel_type
-             AND json_extract(lane.value, '$[1]') = COALESCE(j.channel_id, j.sender)
-         )
-         AND NOT EXISTS (
-           SELECT 1 FROM inbox_routes r
-           WHERE r.channel_type = j.channel_type
-             AND r.channel_id = COALESCE(j.channel_id, j.sender)
-             AND r.blocked = 1
-         )
-         AND NOT EXISTS (
-           SELECT 1 FROM jobs prior
-           WHERE prior.channel_type = j.channel_type
-             AND COALESCE(prior.channel_id, prior.sender) = COALESCE(j.channel_id, j.sender)
-             AND (prior.route_order < j.route_order OR (prior.route_order = j.route_order AND prior.seq < j.seq))
-             AND prior.state IN ('queued', 'ready', 'running', 'sending')
-         )`,
-      busyJson,
-    )
-    return row && row.next_at !== null && row.next_at !== undefined ? Number(row.next_at) : null
+    return this.nextScheduledJob(busyRoutes)?.next_ms ?? null
   }
 
   hasPendingJobs(): boolean {
     return (
-      this.stmts.getRow("SELECT 1 FROM jobs WHERE state IN ('queued', 'running', 'ready', 'sending') LIMIT 1") !== undefined
+      this.stmts.getRow("SELECT 1 FROM jobs WHERE state IN ('queued', 'ready', 'running', 'sending') LIMIT 1") !== undefined
       || this.stmts.getRow('SELECT 1 FROM inbox_staged LIMIT 1') !== undefined
     )
   }
 
-  markJobRunning(seq: number, sessionId: string | null = null): void {
-    this.stmts.run(
-      "UPDATE jobs SET state = 'running', session_id = COALESCE(?, session_id) WHERE seq = ?",
+  markJobRunning(seq: number, sessionId: string | null = null): boolean {
+    return Number(this.stmts.run(
+      "UPDATE jobs SET state = 'running', session_id = COALESCE(?, session_id) WHERE seq = ? AND state = 'queued'",
       sessionId,
       seq,
-    )
+    ).changes) === 1
   }
 
-  markJobReady(seq: number, reply: string, metadata?: Record<string, unknown> | null): void {
-    this.stmts.run(
-      "UPDATE jobs SET state = 'ready', reply = ?, metadata = ? WHERE seq = ?",
+  replaceRunningSession(seq: number, sessionId: string): boolean {
+    return Number(this.stmts.run(
+      "UPDATE jobs SET session_id = ? WHERE seq = ? AND state = 'running'", sessionId, seq,
+    ).changes) === 1
+  }
+
+  markJobReady(seq: number, reply: string, metadata?: Record<string, unknown> | null): boolean {
+    return Number(this.stmts.run(
+      "UPDATE jobs SET state = 'ready', reply = ?, metadata = ? WHERE seq = ? AND state = 'running'",
       reply,
       metadata ? JSON.stringify(metadata) : null,
       seq,
-    )
+    ).changes) === 1
   }
 
-  markJobSending(seq: number): void {
-    this.stmts.run("UPDATE jobs SET state = 'sending', attempts = attempts + 1 WHERE seq = ?", seq)
+  // Reserve immediately before the native inbox mutation. A crash after
+  // this point must leave an interrupted running row, never a fresh prompt.
+  reserveSteer(seq: number, parent: number, sessionId: string): boolean {
+    return Number(this.stmts.run(
+      `UPDATE jobs AS j SET state = 'running', session_id = ?
+       WHERE j.seq = ? AND j.state = 'queued' AND j.attempts = 0 AND j.result_id IS NULL
+         AND EXISTS (SELECT 1 FROM jobs p WHERE p.seq = ? AND p.state = 'running'
+           AND p.session_id = ? AND p.sender = j.sender AND p.channel_type = j.channel_type
+           AND COALESCE(p.channel_id, p.sender) = COALESCE(j.channel_id, j.sender))
+         AND NOT EXISTS (SELECT 1 FROM jobs q WHERE q.channel_type = j.channel_type
+           AND COALESCE(q.channel_id, q.sender) = COALESCE(j.channel_id, j.sender)
+           -- Match the jobs_route_order partial index before narrowing to pending work.
+           AND q.state IN ('queued','ready','running','sending')
+           AND q.state IN ('queued','ready') AND (q.route_order, q.seq) < (j.route_order, j.seq))`,
+      sessionId, seq, parent, sessionId,
+    ).changes) === 1
+  }
+
+  markJobSending(seq: number, merged?: readonly number[]): boolean {
+    if (merged?.length) {
+      return withTransaction(this.db, () => {
+        if (!this.markJobSending(seq)) return false
+        for (const id of merged) {
+          if (!this.markJobSending(id)) throw new Error('steer_not_sendable')
+        }
+        return true
+      })
+    }
+    return Number(this.stmts.run(
+      `UPDATE jobs SET state = 'sending', attempts = attempts + 1
+       WHERE seq = ? AND state IN ('queued','ready','running') AND attempts = 0 AND result_id IS NULL`, seq,
+    ).changes) === 1
   }
 
   markJobSent(seq: number, resultId: string, merged: readonly number[] = []): void {
     const stmt = this.stmts.get(
-      "UPDATE jobs SET state = 'sent', result_id = ?, input = '', reply = NULL, metadata = NULL WHERE seq = ?",
+      "UPDATE jobs SET state = 'sent', result_id = ?, input = '', reply = NULL, metadata = NULL WHERE seq = ? AND state IN ('queued','running','ready','sending')",
     )
     if (merged.length === 0) {
       stmt.run(resultId, seq)
@@ -759,11 +885,25 @@ export class RuntimeDb {
   }
 
   retryJob(seq: number, nextMs: number): void {
-    this.stmts.run("UPDATE jobs SET state = 'ready', next_ms = ? WHERE seq = ?", nextMs, seq)
+    this.stmts.run("UPDATE jobs SET state = 'ready', next_ms = ? WHERE seq = ? AND state IN ('queued','ready','sending')", nextMs, seq)
   }
 
-  reviewJob(seq: number, issue: string): void {
-    this.stmts.run("UPDATE jobs SET state = 'review', issue = ? WHERE seq = ?", redactSecrets(issue), seq)
+  reviewJob(seq: number, issue: string, confirmedId?: string): void {
+    this.stmts.run(
+      `UPDATE jobs SET state = 'review', issue = ?, result_id = COALESCE(result_id, ?)
+       WHERE seq = ? AND state IN ('queued','running','ready','sending')`,
+      redactSecrets(issue), confirmedId || null, seq,
+    )
+  }
+
+  // A send already in progress must retain its receipt or go to review.
+  stopRouteJobs(type: ChannelType, address: string, exceptSeq = 0): number {
+    return Number(this.stmts.run(
+      `UPDATE jobs SET state = 'stopped', issue = 'stopped_by_user', input = '', reply = NULL, metadata = NULL
+       WHERE channel_type = ? AND COALESCE(channel_id, sender) = ? AND seq <> ?
+         AND state IN ('queued', 'ready', 'running', 'sending') AND state <> 'sending'`,
+      type, address, exceptSeq,
+    ).changes)
   }
 
   stopJob(seq: number, merged: readonly number[] = []): boolean {
@@ -782,7 +922,7 @@ export class RuntimeDb {
 
   ignoreJob(seq: number, issue: string): void {
     this.stmts.run(
-      "UPDATE jobs SET state = 'ignored', issue = ?, input = '', reply = NULL, metadata = NULL WHERE seq = ?",
+      "UPDATE jobs SET state = 'ignored', issue = ?, input = '', reply = NULL, metadata = NULL WHERE seq = ? AND state IN ('queued','running','ready')",
       redactSecrets(issue),
       seq,
     )
@@ -790,22 +930,39 @@ export class RuntimeDb {
 
   // ---- Review queue helpers ----
 
-  listReviewJobs(options: { readonly limit?: number; readonly offset?: number } = {}): ReviewJob[] {
-    const limit = Number.isInteger(options.limit) && (options.limit ?? 0) > 0 ? Math.min(options.limit!, 200) : 50
+  reviewCount(): number {
+    return this.stmts.getRow<{ n: number }>(
+      "SELECT COUNT(*) AS n FROM (SELECT 1 FROM jobs WHERE state = 'review' ORDER BY seq DESC LIMIT ?)",
+      REVIEW_COUNT_CAP,
+    )!.n
+  }
+
+  listReviewJobs(options: ReviewListOptions = {}): ReviewJob[] {
+    return this.listReviewPage(options).items
+  }
+
+  listReviewPage(options: ReviewListOptions = {}): { items: ReviewJob[]; nextBeforeSeq?: number } {
+    const limit = Number.isInteger(options.limit) && (options.limit ?? 0) > 0 ? Math.min(options.limit!, REVIEW_COUNT_CAP) : 50
     const offset = Number.isInteger(options.offset) && (options.offset ?? 0) >= 0 ? options.offset! : 0
-    const rows = this.stmts.allRows<JobRow>(
-      "SELECT * FROM jobs WHERE state = 'review' ORDER BY seq DESC LIMIT ? OFFSET ?",
-      limit,
-      offset,
+    const { beforeSeq } = options
+    if (beforeSeq !== undefined && (!Number.isSafeInteger(beforeSeq) || beforeSeq < 1)) throw new Error('invalid_review_seq')
+    // Project only presence flags. Never materialize messages, attachments or receipts in the list.
+    const rows = this.stmts.allRows<Pick<JobRow, 'seq' | 'message_id' | 'state' | 'attempts' | 'issue' | 'channel_type' | 'received_ms'> & {
+      channel_id: string; has_input: number; has_result_id: number
+    }>(
+      `SELECT seq, message_id, state, attempts, issue, channel_type, COALESCE(channel_id, sender) AS channel_id, received_ms,
+              typeof(input) = 'text' AND input <> '' AS has_input, COALESCE(result_id, '') <> '' AS has_result_id
+       FROM jobs WHERE state = 'review' AND seq <= ? ORDER BY seq DESC LIMIT ? OFFSET ?`,
+      beforeSeq === undefined ? Number.MAX_SAFE_INTEGER : beforeSeq - 1, limit, offset,
     )
-    return rows.map((row) => {
-      const hasResultId = Boolean(row.result_id)
-      const eligibility = isRequeueEligible(row)
+    const items = rows.map((row) => {
+      const hasResultId = row.has_result_id === 1
+      const eligibility = isRequeueEligible(row, row.has_input === 1, hasResultId)
       return {
         seq: row.seq,
         messageId: row.message_id,
         channelType: row.channel_type,
-        channelId: row.channel_id ?? row.sender,
+        channelId: row.channel_id,
         issue: row.issue ? redactSecrets(row.issue) : 'review',
         attempts: row.attempts ?? 0,
         hasResultId,
@@ -813,6 +970,10 @@ export class RuntimeDb {
         receivedMs: row.received_ms ?? 0,
       }
     })
+    // A sparse queue may require scanning the entire history to find one more
+    // row. Offer a cursor on full pages and let the operator choose to look.
+    const last = items.at(-1)
+    return items.length === limit && last && last.seq > 1 ? { items, nextBeforeSeq: last.seq } : { items }
   }
 
   dismissReviewJob(seq: number, reason?: string): { ok: boolean; seq?: number; issue?: string; reason?: string } {
@@ -841,7 +1002,7 @@ export class RuntimeDb {
     if (!Number.isInteger(seq) || seq < 1) return { ok: false, refused: true, reason: 'invalid_seq' }
     const row = this.getJob(seq)
     if (!row) return { ok: false, refused: true, reason: 'not_found' }
-    const eligibility = isRequeueEligible(row)
+    const eligibility = isRequeueEligible(row, typeof row.input === 'string' && row.input.length > 0, Boolean(row.result_id))
     if (!eligibility.eligible) {
       return { ok: false, refused: true, reason: eligibility.reason, seq }
     }
@@ -971,6 +1132,64 @@ export class RuntimeDb {
     ).map((r) => r.event_id)
   }
 
+  pendingCardAcks(after: number): Array<{ rowid: number; event_id: string }> {
+    return this.stmts.allRows(
+      'SELECT rowid, event_id FROM pending_card_acks WHERE rowid > ? ORDER BY rowid LIMIT 21',
+      after,
+    )
+  }
+
+  nextEventAckAt(cardRetryAt: number): number | null {
+    const row = this.stmts.getRow<{ due: number | null }>(
+      `SELECT MIN(due) AS due FROM (
+         SELECT ? AS due WHERE EXISTS (SELECT 1 FROM pending_card_acks)
+         UNION ALL SELECT MIN(retry_ms) FROM message_event_acks WHERE acked = 0
+       )`,
+      cardRetryAt,
+    )
+    return row?.due ?? null
+  }
+
+  setRecoveryPending(pending: boolean, nowMs = Date.now()): void {
+    this.stmts.run(
+      'UPDATE event_recovery SET ready = ?, started_at = ? WHERE id = 1',
+      pending ? 0 : 1, pending ? Math.max(1, nowMs) : 0,
+    )
+  }
+
+  /** Commit a consecutive prefix, its ACK obligations and its cursor together. */
+  commitRecoveredEvents(
+    events: readonly RecoveredEvent[],
+    nowMs: number,
+    onInserted?: (type: ChannelType, id: string, seq: number) => void,
+  ): number {
+    const last = events.at(-1)
+    if (!last) return 0
+    const added: { job: AddJobMessage; seq: number }[] = []
+    const count = withTransaction(this.db, () => {
+      let inserted = 0
+      for (const event of events) {
+        if (event.kind === 'message') {
+          if (event.job) {
+            const { seq } = this.addJob(event.id, event.job, nowMs)
+            if (seq !== null) {
+              inserted++
+              if (onInserted) added.push({ job: event.job, seq })
+            }
+          }
+          this.markInboxSeen(event.messageId)
+          if (!this.queueMessageEventAck(event.id, event.messageId)) throw new Error('event_ack_conflict')
+        } else if (event.kind === 'card') {
+          this.queuePendingCardAck(event.id)
+        }
+      }
+      this.stmts.run('UPDATE event_recovery SET bootstrap_cursor = ? WHERE id = 1', last.id)
+      return inserted
+    })
+    for (const { job, seq } of added) onInserted?.(job.channelType ?? 1, job.channelId ?? job.sender, seq)
+    return count
+  }
+
   markMessageEventAcked(eventId: string, batched = false): void {
     if (!isDecimalInt64(eventId)) return
     if (batched) {
@@ -1044,7 +1263,7 @@ export class RuntimeDb {
   checkUpgradeIdle(): UpgradeIdleCheck {
     const activeJobs = Number(
       this.stmts.getRow<{ total: number }>(
-        "SELECT COUNT(*) AS total FROM jobs WHERE state IN ('queued', 'running', 'ready', 'sending')",
+        "SELECT COUNT(*) AS total FROM jobs WHERE state IN ('queued', 'ready', 'running', 'sending')",
       )?.total ?? 0,
     )
     const pendingCardAcks = Number(
@@ -1076,9 +1295,9 @@ export class RuntimeDb {
 
   close(): void {
     if (this.#closed) return
-    this.#closed = true
     this.batch.close()
     this.stmts.clear()
     this.db.close()
+    this.#closed = true
   }
 }

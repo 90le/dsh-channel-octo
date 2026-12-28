@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type {
   AccountSummary,
   DoctorReport,
@@ -9,7 +9,7 @@ import type {
 import { errorText, type Translator } from '../i18n/index.ts'
 import { ApiError, type ApiClient } from '../store/api-client.ts'
 import { useMutation, useQuery } from '../store/hooks.ts'
-import type { ServerState } from '../store/sse-store.ts'
+import { formatReviewCount, type ServerState } from '../store/sse-store.ts'
 import {
   Badge,
   Button,
@@ -24,7 +24,19 @@ function formatMs(val: number | null): string {
   return val === null ? '—' : `${val} ms`
 }
 
+function reviewAdvice(issue: string, t: Translator): string | undefined {
+  if (issue.startsWith('steer_unconfirmed')) return t('reviewSteer')
+  if (issue === 'delivery_state_unconfirmed') return t('reviewPersistence')
+  if (issue === 'send_partial') return t('reviewPartial')
+  if (issue === 'send_unconfirmed') return t('reviewUnknown')
+  if (issue === 'interrupted_ready') return t('reviewInterrupted')
+  const files = /^delivery_incomplete:(\d+)\/(\d+)$/.exec(issue)
+  if (files) return t('reviewFiles', { done: files[1]!, total: files[2]! })
+  return undefined
+}
+
 export interface OpsEcoViewProps {
+  readonly scope?: 'bot' | 'global'
   readonly t: Translator
   readonly lang: 'zh' | 'en'
   readonly api: ApiClient
@@ -39,6 +51,7 @@ export interface OpsEcoViewProps {
 }
 
 export function OpsEcoView({
+  scope,
   t,
   lang,
   api,
@@ -62,6 +75,10 @@ export function OpsEcoView({
 
   // Review state
   const [reviewNotice, setReviewNotice] = useState<{ tone: 'good' | 'bad'; text: string } | null>(null)
+  const [cursor, setCursor] = useState<{ accountId: string; seq: number } | null>(null)
+  const currentAccount = useRef(activeAccount?.id)
+  currentAccount.current = activeAccount?.id
+  const beforeSeq = cursor && cursor.accountId === activeAccount?.id ? cursor.seq : undefined
 
   // Config / upgrade state
   const [importText, setImportText] = useState('')
@@ -77,13 +94,14 @@ export function OpsEcoView({
   }, [server.current, server.pending, server.default])
 
   useEffect(() => {
-    setSyncIds(accounts.map((a) => a.id))
-  }, [accounts.length])
+    setSyncIds(previous=>previous.filter(id=>accounts.some(a=>a.id===id)))
+  }, [accounts])
 
   useEffect(() => {
     setDoctorReport(null)
     setDoctorError(null)
     setReviewNotice(null)
+    setCursor(null)
   }, [activeAccount?.id])
 
   const telemetryQuery = useQuery(
@@ -93,8 +111,8 @@ export function OpsEcoView({
   )
 
   const reviewsQuery = useQuery(
-    (signal) => api.fetchReviews(activeAccount!.id, signal),
-    [activeAccount?.id],
+    async (signal) => ({ ...await api.fetchReviews(activeAccount!.id, signal, beforeSeq), beforeSeq }),
+    [activeAccount?.id, beforeSeq],
     { enabled: Boolean(activeAccount) },
   )
 
@@ -102,8 +120,8 @@ export function OpsEcoView({
   const checkUpdateMutation = useMutation(async (_: void, signal) => api.checkEcoCliUpdate(signal))
   const syncEcoMutation = useMutation(async (ids: string[], signal) => api.applyEcoToWorkspaces(ids, signal))
   const doctorMutation = useMutation(async (_: void, signal) => api.runDoctor(activeAccount!.id, signal))
-  const reviewMutation = useMutation(async (input: { seq: number; action: 'archive' | 'dismiss' | 'requeue' }, signal) => {
-    return api.disposeReview(activeAccount!.id, input.seq, input.action, signal)
+  const reviewMutation = useMutation(async (input: { accountId: string; seq: number; action: 'archive' | 'dismiss' | 'requeue' }, signal) => {
+    return api.disposeReview(input.accountId, input.seq, input.action, signal)
   })
   const exportMutation = useMutation(async (_: void, signal) => api.exportConfig(signal))
   const importMutation = useMutation(async (payload: unknown, signal) => api.importConfig(payload, signal))
@@ -168,12 +186,16 @@ export function OpsEcoView({
   }
 
   const handleReviewAction = async (seq: number, action: 'archive' | 'dismiss' | 'requeue') => {
+    const accountId = activeAccount?.id
+    if (!accountId || accountId !== currentAccount.current) return
     setReviewNotice(null)
     try {
-      await reviewMutation.mutate({ seq, action })
+      await reviewMutation.mutate({ accountId, seq, action })
+      if (accountId !== currentAccount.current) return
       reviewsQuery.reload()
       await onRefresh()
     } catch (err) {
+      if (accountId !== currentAccount.current) return
       const code = err instanceof ApiError ? err.code : 'requeue_refused'
       setReviewNotice({ tone: 'bad', text: errorText(t, code) })
     }
@@ -207,10 +229,10 @@ export function OpsEcoView({
       return
     }
     try {
-      await importMutation.mutate(parsed)
+      const result = await importMutation.mutate(parsed) as { importedAccounts?:number;importedRoutes?:number }
       setImportText('')
       await onRefresh()
-      setConfigNotice({ tone: 'good', text: t('configImportDone') })
+      setConfigNotice({ tone: 'good', text: t('configReport',{accounts:result?.importedAccounts??0,routes:result?.importedRoutes??0}) })
     } catch (err) {
       const code = err instanceof ApiError ? err.code : 'invalid_import_payload'
       setConfigNotice({ tone: 'bad', text: errorText(t, code) })
@@ -240,12 +262,17 @@ export function OpsEcoView({
     }
   }
 
-  const metrics = telemetryQuery.data?.metrics ?? activeAccount?.metrics
-  const reviews = reviewsQuery.data?.items ?? []
+  // useQuery retains its previous data while fetching. Never display or act on
+  // rows from the preceding account or page, even during the first render.
+  const snapshot = telemetryQuery.data
+  const metrics = snapshot && snapshot.accountId === activeAccount?.id ? snapshot.metrics : activeAccount?.metrics
+  const page = reviewsQuery.data
+  const reviews = page && page.accountId === activeAccount?.id && page.beforeSeq === beforeSeq ? page.items : undefined
+  const next = reviews && page?.nextBeforeSeq
 
   return (
     <div className="dsho-v3-view">
-      {/* 1. Octo CLI ecosystem */}
+      {scope !== 'bot' && <>
       <section className="dsho-v3-card">
         <SectionHeader
           title={t('ecoTitle')}
@@ -329,6 +356,7 @@ export function OpsEcoView({
         )}
       </section>
 
+      </>}
       {/* 2. Live Telemetry */}
       {activeAccount && metrics && (
         <section className="dsho-v3-card">
@@ -358,7 +386,7 @@ export function OpsEcoView({
             <div className="dsho-v3-fact"><dt>{t('mQuestionWaits')}</dt><dd>{metrics.questionWaits}</dd></div>
             <div className="dsho-v3-fact"><dt>{t('mApprovalWaits')}</dt><dd>{metrics.approvalWaits}</dd></div>
             <div className="dsho-v3-fact"><dt>{t('mCompactions')}</dt><dd>{metrics.compactions}</dd></div>
-            <div className="dsho-v3-fact"><dt>{t('mReviews')}</dt><dd>{metrics.reviewCount}</dd></div>
+            <div className="dsho-v3-fact"><dt>{t('mReviews')}</dt><dd>{formatReviewCount(metrics.reviewCount)}</dd></div>
           </dl>
         </section>
       )}
@@ -418,67 +446,80 @@ export function OpsEcoView({
             title={`${t('reviewsTitle')} · ${activeAccount.label}`}
             subtitle={t('reviewsSub')}
             actions={
-              <Button size="sm" variant="ghost" onClick={reviewsQuery.reload}>
-                {t('refresh')}
-              </Button>
+              <>
+                {beforeSeq !== undefined && (
+                  <Button size="sm" onClick={() => setCursor(null)}>{t('reviewLatest')}</Button>
+                )}
+                {next !== undefined && (
+                  <Button size="sm" disabled={reviewsQuery.loading || reviewMutation.pending}
+                    onClick={() => setCursor({ accountId: activeAccount.id, seq: next })}>{t('reviewOlder')}</Button>
+                )}
+                <Button size="sm" variant="ghost" onClick={reviewsQuery.reload}>{t('refresh')}</Button>
+              </>
             }
           />
           {reviewNotice && <Notice tone={reviewNotice.tone}>{reviewNotice.text}</Notice>}
           {reviewsQuery.error && <Notice tone="bad">{errorText(t, reviewsQuery.error)}</Notice>}
-          {reviews.length === 0 ? (
-            <EmptyState title={t('reviewsEmpty')} description={t('reviewsSub')} />
+          {!reviews ? (
+            !reviewsQuery.error && <div className="dsho-v3-muted">{t('reviewLoading')}</div>
+          ) : reviews.length === 0 ? (
+            <EmptyState title={t(beforeSeq === undefined ? 'reviewsEmpty' : 'reviewPageEmpty')} description={t('reviewsSub')} />
           ) : (
             <div className="dsho-v3-stack">
-              {reviews.map((item) => (
-                <div key={item.seq} className="dsho-v3-list-item">
-                  <div className="dsho-v3-list-item-main">
-                    <div className="dsho-v3-row">
-                      <strong>#{item.seq}</strong>
-                      <Badge tone="warn" className="dsho-v3-badge-wrap">{item.issue}</Badge>
-                      <Pill>{t('reviewAttempts', { n: item.attempts })}</Pill>
-                      <Pill tone={item.hasResultId ? 'warn' : 'neutral'}>
-                        {item.hasResultId ? t('reviewHasResult') : t('reviewNoResult')}
-                      </Pill>
+              {reviews.map((item) => {
+                const advice = reviewAdvice(item.issue, t)
+                return (
+                  <div key={item.seq} className="dsho-v3-list-item">
+                    <div className="dsho-v3-list-item-main">
+                      <div className="dsho-v3-row">
+                        <strong>#{item.seq}</strong>
+                        <Badge tone="warn" className="dsho-v3-badge-wrap">{item.issue}</Badge>
+                        <Pill>{t('reviewAttempts', { n: item.attempts })}</Pill>
+                        <Pill tone={item.hasResultId ? 'warn' : 'neutral'}>
+                          {item.hasResultId ? t('reviewHasResult') : t('reviewNoResult')}
+                        </Pill>
+                      </div>
+                      {advice && <div className="dsho-v3-muted">{advice}</div>}
+                      <div className="dsho-v3-muted dsho-v3-mono">
+                        {t('reviewMsgLabel')}: {item.messageId} · {t('reviewChLabel')}: {item.channelId}
+                      </div>
                     </div>
-                    <div className="dsho-v3-muted dsho-v3-mono">
-                      {t('reviewMsgLabel')}: {item.messageId} · {t('reviewChLabel')}: {item.channelId}
-                    </div>
+                    {canManage && (
+                      <div className="dsho-v3-row">
+                        <Button
+                          size="sm"
+                          disabled={reviewMutation.pending || !item.canRequeue}
+                          title={!item.canRequeue ? t('reviewRequeueDisabled') : undefined}
+                          onClick={() => void handleReviewAction(item.seq, 'requeue')}
+                        >
+                          {t('reviewRequeue')}
+                        </Button>
+                        <Button
+                          size="sm"
+                          disabled={reviewMutation.pending}
+                          onClick={() => void handleReviewAction(item.seq, 'archive')}
+                        >
+                          {t('reviewArchive')}
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          disabled={reviewMutation.pending}
+                          onClick={() => void handleReviewAction(item.seq, 'dismiss')}
+                        >
+                          {t('reviewDismiss')}
+                        </Button>
+                      </div>
+                    )}
                   </div>
-                  {canManage && (
-                    <div className="dsho-v3-row">
-                      <Button
-                        size="sm"
-                        disabled={reviewMutation.pending || !item.canRequeue}
-                        title={!item.canRequeue ? t('reviewRequeueDisabled') : undefined}
-                        onClick={() => void handleReviewAction(item.seq, 'requeue')}
-                      >
-                        {t('reviewRequeue')}
-                      </Button>
-                      <Button
-                        size="sm"
-                        disabled={reviewMutation.pending}
-                        onClick={() => void handleReviewAction(item.seq, 'archive')}
-                      >
-                        {t('reviewArchive')}
-                      </Button>
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        disabled={reviewMutation.pending}
-                        onClick={() => void handleReviewAction(item.seq, 'dismiss')}
-                      >
-                        {t('reviewDismiss')}
-                      </Button>
-                    </div>
-                  )}
-                </div>
-              ))}
+                )
+              })}
             </div>
           )}
         </section>
       )}
 
-      {/* 5. Config export/import & upgrade check */}
+      {scope !== 'bot' && <>
       <section className="dsho-v3-card">
         <SectionHeader title={t('configTitle')} subtitle={t('configSub')} />
         {configNotice && <Notice tone={configNotice.tone}>{configNotice.text}</Notice>}
@@ -551,7 +592,7 @@ export function OpsEcoView({
             </Button>
           </div>
         )}
-      </section>
+      </section></>}
     </div>
   )
 }

@@ -314,9 +314,16 @@ export const ReviewJobSchema = s.object({
 })
 export type ReviewJob = Infer<typeof ReviewJobSchema>
 
+export interface ReviewListOptions {
+  readonly limit?: number
+  readonly offset?: number
+  readonly beforeSeq?: number
+}
+
 export const ReviewListResponseSchema = s.object({
   accountId: AccountIdSchema,
   items: s.array(ReviewJobSchema),
+  nextBeforeSeq: s.optional(s.integer({ min: 1 })),
 })
 export type ReviewListResponse = Infer<typeof ReviewListResponseSchema>
 

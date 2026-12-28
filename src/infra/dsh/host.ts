@@ -143,7 +143,8 @@ interface LiveAgentLike extends IsolatedAgentLike {
   status?: string
   model?: { current?: () => ModelProfile | undefined }
   whenIdle?: () => Promise<void>
-  cancel?: (reason: { kind: string }, opts?: { keepInbox?: boolean }) => void
+  cancel?: (reason: { kind: string; reason?: string }, opts?: { keepInbox?: boolean }) => void
+  wake?: () => void
   steer?: (message: Record<string, unknown>) => void
   followup: (message: Record<string, unknown>) => void
   runMaintenance?: (fn: (signal: AbortSignal) => Promise<unknown>) => Promise<unknown>
@@ -990,6 +991,8 @@ export class DshHost {
     let settlement: Promise<void> | undefined
     let epoch = 0
     let contaminated = false
+    let generating = false
+    let interrupt: { id: string; turn: number; confirmed: boolean } | undefined
 
     const steering = new Map<string, { claimed: boolean }>()
     const otherTurns = new Set<number>()
@@ -1030,6 +1033,29 @@ export class DshHost {
 
     try {
       return await new Promise<string>((resolve, reject) => {
+        // Steer first, then cancel only this owned model stream. The native
+        // driver latches wake() behind cancellation and keeps the same writer.
+        const interruptGeneration = (): void => {
+          if (!generating || interrupt || !owned || !open || signal.aborted || turnEnded ||
+            !authority.active || authority.mixed || contaminated || claimedTurn === undefined ||
+            pendingCalls.size || ownedCalls.size || deliverables.size || continuation.children.size ||
+            continuation.pendingJobs || typeof agent.cancel !== 'function' || typeof agent.wake !== 'function' ||
+            typeof agent.whenIdle !== 'function' || agent.status !== 'running') return
+          for (const [id, item] of steering) {
+            if (item.claimed || !agent.inbox?.locate?.(id)) continue
+            interrupt = { id, turn: claimedTurn, confirmed: false }
+            generating = false
+            try {
+              agent.cancel({ kind: 'hook', reason: id }, { keepInbox: true })
+              if (!signal.aborted && open) agent.wake()
+            } catch {
+              open = false
+              reject(new Error('steer_interrupt_failed'))
+            }
+            break
+          }
+        }
+
         const settle = (): void => {
           if (settlement) return
           settlement = (async () => {
@@ -1163,6 +1189,23 @@ export class DshHost {
                 authority.mixed = otherTurns.has(claimedTurn)
                 if (authority.mixed) authority.approval?.revoke()
                 onStage('running')
+              } else if (interrupt?.confirmed && payload.message?.id === interrupt.id &&
+                payload.turn === interrupt.turn + 1 && open && !signal.aborted && !contaminated &&
+                !authority.mixed && !otherTurns.has(payload.turn)) {
+                steering.get(interrupt.id)!.claimed = true
+                interrupt = undefined
+                claimedTurn = payload.turn
+                authority.turn = claimedTurn
+                authority.active = true
+                turnEnded = false
+                terminalReason = undefined
+                finalText = ''
+                attempt = undefined
+                thinkingChars = 0
+                answeringChars = 0
+                epoch++
+                progress.clear()
+                onStage('steered')
               } else if (claimedTurn !== undefined && continuation.accepts(payload.message) && !contaminated) {
                 if (payload.turn !== claimedTurn) {
                   claimedTurn = payload.turn
@@ -1225,7 +1268,15 @@ export class DshHost {
                 }
               }
               if (owner?.id !== agent.id || claimedTurn === undefined || turnEnded || !open) return
-              if (frame?.type === 'start' && frame.turn === claimedTurn) attempt = frame.attemptId
+              if (frame?.type === 'start' && frame.turn === claimedTurn) {
+                attempt = frame.attemptId
+                generating = attempt !== undefined
+                if (onSteer && steering.size) interruptGeneration()
+              }
+              if (generating && frame?.attemptId === attempt && frame &&
+                (frame.type === 'end' || frame.chunk?.type === 'finish' || frame.chunk?.type?.startsWith('tool'))) {
+                generating = false
+              }
               if (
                 attempt !== undefined &&
                 frame?.type === 'chunk' &&
@@ -1276,6 +1327,8 @@ export class DshHost {
                 progress.clear()
               }
 
+              if (event.type === 'assistant/message' || event.type === 'assistant/attempt' ||
+                event.type === 'step/end' || event.type === 'turn/end') generating = false
               if (event.type === 'step/start') {
                 finalText = ''
               } else if (event.type === 'tool/call') {
@@ -1307,7 +1360,12 @@ export class DshHost {
                 }
               } else if (event.type === 'turn/end') {
                 turnEnded = true
-                terminalReason = event.data['reason'] as { kind?: string } | undefined
+                const end = event.data['reason'] as { kind?: string; reason?: { kind?: string; reason?: string } } | undefined
+                terminalReason = end
+                if (interrupt && interrupt.turn === claimedTurn && end?.kind === 'aborted' &&
+                  end.reason?.kind === 'hook' && end.reason.reason === interrupt.id) {
+                  interrupt.confirmed = true
+                }
                 epoch++
                 settle()
               }
@@ -1320,7 +1378,9 @@ export class DshHost {
           onSteer((steerText, reserve) => {
             if (
               !open ||
+              turnEnded ||
               signal.aborted ||
+              !authority.active ||
               authority.mixed ||
               claimedTurn === undefined ||
               agent.status !== 'running' ||
@@ -1338,6 +1398,7 @@ export class DshHost {
                 content: [{ type: 'text', text: steerText }],
                 source: { kind: 'user', rpcId: id },
               })
+              interruptGeneration()
               return true
             } catch {
               open = false
@@ -1365,6 +1426,15 @@ export class DshHost {
       authority.turn = undefined
       authority.approval?.dispose()
       onSteer?.(undefined)
+      // Do not let unclaimed Octo input leak into the next Web or IM turn.
+      for (const [id, item] of steering) {
+        if (item.claimed) continue
+        try {
+          agent.inbox?.remove?.(id)
+        } catch {
+          // Keep the original turn failure and always release the remaining observers.
+        }
+      }
       for (const cleanupFn of dispose.reverse()) cleanupFn()
     }
   }

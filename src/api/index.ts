@@ -52,7 +52,7 @@ export function registerWeb(
   const unsubscribeEvents = typeof app.subscribeEvents === 'function'
     ? app.subscribeEvents((event) => {
         sseBus.publish(event)
-      })
+      }, () => sseBus.clientCount > 0)
     : undefined
 
   const handler = createGatewayHandler(

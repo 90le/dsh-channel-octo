@@ -47,6 +47,17 @@ const VALID_ACCOUNT = {
   autoTranscribeVoice: false,
 }
 
+test('account options survive a real close and reopen, including progress detail', () => {
+  withTempDir(dir => {
+    const path = join(dir, 'registry.sqlite')
+    const saved = {...VALID_ACCOUNT, progressDetail:'minimal', sendMode:'steer', model:'test-model', provider:'test-provider', reasoningEffort:'high', agentPreset:'standard'}
+    const writer = new RegistryDb(path)
+    try { writer.upsertAccount(saved) } finally { writer.close() }
+    const reader = new RegistryDb(path)
+    try { assert.deepEqual(reader.getAccount(saved.id).account, saved) } finally { reader.close() }
+  })
+})
+
 test('RegistryDb: schema has no assistants table, enforces WAL, durable proactive ledger survives restart', () => {
   withTempDir((dir) => {
     const dbPath = join(dir, 'registry.sqlite')

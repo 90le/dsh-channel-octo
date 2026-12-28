@@ -1,0 +1,479 @@
+.dsho-v3-studio {
+  container: octo / inline-size;
+  --dsho-accent: var(--dsw-alias-brand-primary, #087560);
+  --oc-tint: color-mix(in srgb, #13957b 10%, var(--dsho-surface));
+  --oc-green: light-dark(#086856, #63dcc3);
+  background: color-mix(in srgb, var(--dsho-bg) 96%, #648a98);
+}
+.dsho-v3-studio .dsho-v3-shell {
+  max-width: 1400px;
+  flex: 1 0 auto;
+  padding: 0 3% 36px;
+  gap: 20px;
+}
+.dsho-v3-studio .dsho-v3-header {
+  align-items: center;
+  padding: 18px 0;
+  border-bottom: 1px solid var(--dsho-edge);
+}
+.dsho-v3-studio .dsho-v3-logo {
+  background: #096b5a;
+  color: white;
+}
+.dsho-v3-studio .dsho-v3-logo svg {
+  width: 29px;
+  height: 29px;
+}
+.oc-layout {
+  display: flex;
+  gap: 20px;
+  align-items: start;
+  min-width: 0;
+}
+.oc-side {
+  flex: 0 0 clamp(235px, 25%, 300px);
+  position: sticky;
+  top: 10px;
+}
+.oc-content {
+  flex: 1;
+  min-width: 0;
+  border-radius: 16px;
+  background: var(--dsho-surface);
+  border: 1px solid var(--dsho-edge);
+}
+.oc-content main,
+.oc-roster,
+.oc-items {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 12px;
+}
+.oc-content main {
+  padding: 19px 22px 24px;
+}
+.oc-content .dsho-v3-card {
+  padding: 16px;
+  border-color: var(--dsho-edge);
+  overflow-wrap: anywhere;
+}
+.oc-identity,
+.oc-current,
+.oc-items button,
+.oc-directory button,
+.oc-facts button {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.oc-identity {
+  padding: 17px 22px 10px;
+  justify-content: space-between;
+}
+.oc-current,
+.oc-items button,
+.oc-directory button,
+.oc-facts button {
+  min-width: 0;
+  text-align: left;
+  cursor: pointer;
+  font: inherit;
+  color: inherit;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 11px;
+  padding: 12px;
+}
+.oc-current {
+  padding: 2px 0;
+  font-size: 17px;
+}
+.oc-current > span:nth-child(2),
+.oc-items button > span:nth-child(2),
+.oc-directory button > span:nth-child(2) {
+  flex: 1;
+  min-width: 0;
+}
+.oc-items button,
+.oc-directory button {
+  width: 100%;
+}
+.oc-items {
+  gap: 5px;
+  max-height: 56vh;
+  overflow: auto;
+}
+.oc-items strong,
+.oc-items small,
+.oc-current strong,
+.oc-current small {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.oc-layout small,
+.oc-roster small {
+  display: block;
+  font-size: 12px;
+  color: var(--dsho-muted);
+  line-height: 1.65;
+}
+.oc-mark {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 38px;
+  height: 38px;
+  color: var(--oc-green);
+  background: var(--oc-tint);
+  border-radius: 11px;
+  font-weight: 600;
+}
+.oc-current .oc-mark {
+  width: 48px;
+  height: 48px;
+}
+.oc-items [aria-pressed='true'],
+.oc-items button:hover,
+.oc-directory button:hover,
+.oc-facts button:hover {
+  background: var(--oc-tint);
+  border-color: color-mix(in srgb, #0d9b7a 32%, transparent);
+}
+.oc-directory {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+.oc-directory button {
+  padding: 17px;
+  border-color: var(--dsho-edge);
+}
+.oc-directory strong {
+  display: block;
+  margin-bottom: 4px;
+}
+.oc-directory button > span:last-child,
+.oc-facts button > span:last-child {
+  font-size: 18px;
+  color: var(--dsho-muted);
+}
+.oc-content .dsho-v3-tabs {
+  border: 0;
+  border-bottom: 1px solid var(--dsho-edge);
+  width: 100%;
+  background: none;
+  border-radius: 0;
+  gap: 17px;
+  padding: 0 20px;
+}
+.oc-content .dsho-v3-tab {
+  border-radius: 0;
+  border-bottom: 3px solid transparent;
+  padding: 12px 7px;
+  font-size: 14px;
+}
+.oc-content .dsho-v3-tab[aria-selected='true'] {
+  color: var(--oc-green);
+  border-color: var(--oc-green);
+  background: transparent;
+  box-shadow: none;
+}
+.oc-facts button {
+  width: 100%;
+  justify-content: space-between;
+  gap: 8px;
+  border-radius: 0;
+  padding: 12px 3px;
+}
+.oc-facts button + button {
+  border-top: 1px solid var(--dsho-edge);
+}
+.oc-facts button > span:first-child {
+  flex: 0 0 32%;
+  color: var(--dsho-muted);
+}
+.oc-facts strong {
+  flex: 1;
+  min-width: 0;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+.oc-metrics {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+.oc-metrics > div {
+  background: var(--dsho-soft);
+  border-radius: 10px;
+  padding: 10px 16px;
+}
+.oc-metrics b {
+  display: block;
+  font-size: 24px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.oc-metrics > div:nth-child(2) b {
+  color: var(--oc-green);
+}
+.oc-content summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+.oc-content details[open] > summary {
+  margin-bottom: 12px;
+}
+.dsho-v3-studio :is(input, textarea, select) {
+  max-width: 100%;
+  min-width: 0;
+}
+.dsho-v3-studio :is(.dsho-v3-row, .dsho-v3-row-between, .dsho-v3-field, .dsho-v3-stack) {
+  min-width: 0;
+}
+.dsho-v3-studio :is(.dsho-v3-modal-header, .dsho-v3-modal-body, .dsho-v3-card) {
+  overflow-wrap: anywhere;
+}
+@container octo (max-width:960px) {
+  .oc-side {
+    display: none;
+  }
+  .dsho-v3-studio .dsho-v3-shell {
+    padding: 0 12px 22px;
+    gap: 12px;
+  }
+}
+@container octo (max-width:700px) {
+  .dsho-v3-studio .dsho-v3-shell {
+    padding: 0;
+    gap: 0;
+  }
+  .dsho-v3-studio .dsho-v3-header {
+    padding: 10px 12px;
+    gap: 8px;
+    background: var(--dsho-surface);
+  }
+  .dsho-v3-studio .dsho-v3-brand {
+    gap: 6px;
+  }
+  .dsho-v3-studio .dsho-v3-brand-title {
+    gap: 6px;
+  }
+  .dsho-v3-studio .dsho-v3-brand-title h1 {
+    font-size: 16px;
+  }
+  .dsho-v3-studio .dsho-v3-logo {
+    width: 31px;
+    height: 31px;
+  }
+  .dsho-v3-studio .dsho-v3-header-actions {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+  .oc-content {
+    background: transparent;
+    border: 0;
+    min-height: 0;
+    padding-bottom: calc(68px + env(safe-area-inset-bottom));
+  }
+  .oc-identity {
+    background: var(--dsho-surface);
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--dsho-edge);
+    position: sticky;
+    top: 0;
+    z-index: 3;
+  }
+  .oc-current .oc-mark {
+    height: 38px;
+    width: 38px;
+  }
+  .oc-current {
+    font-size: 15px;
+    gap: 8px;
+  }
+  .oc-content main {
+    padding: 12px;
+    gap: 12px;
+  }
+  .oc-content .dsho-v3-card {
+    padding: 14px;
+    gap: 11px;
+  }
+  .oc-content .dsho-v3-tabs {
+    position: fixed;
+    inset: auto 0 0;
+    z-index: 6;
+    background: var(--dsho-surface);
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    padding: 6px 7px calc(6px + env(safe-area-inset-bottom));
+    gap: 3px;
+    border-top: 1px solid var(--dsho-edge);
+    overflow: visible;
+    box-shadow: 0 -4px 15px #172b3809;
+  }
+  .oc-content .dsho-v3-tab {
+    justify-content: center;
+    min-width: 0;
+    padding: 11px 0;
+    min-height: 45px;
+    font-size: 13px;
+    border: none;
+    border-radius: 9px;
+    gap: 3px;
+  }
+  .oc-content .dsho-v3-tab[aria-selected='true'] {
+    background: var(--oc-tint);
+  }
+  .oc-directory {
+    display: block;
+    border: 1px solid var(--dsho-edge);
+    border-radius: 14px;
+    padding: 4px 14px;
+    background: var(--dsho-surface);
+  }
+  .oc-directory button {
+    border: 0;
+    padding: 15px 0;
+    border-radius: 0;
+  }
+  .oc-directory button + button {
+    border-top: 1px solid var(--dsho-edge);
+  }
+  .oc-directory button strong {
+    font-size: 15px;
+    margin: 0;
+  }
+  .oc-metrics {
+    gap: 0;
+    border-radius: 10px;
+    overflow: hidden;
+  }
+  .oc-metrics > div {
+    padding: 10px 1px;
+    text-align: center;
+    border-radius: 0;
+  }
+  .oc-metrics b {
+    font-size: 21px;
+  }
+  .oc-facts strong {
+    text-align: right;
+  }
+  .dsho-v3-studio :is(.dsho-v3-grid-2, .dsho-v3-grid-3, .dsho-v3-choice-grid, .dsho-v3-facts) {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .dsho-v3-studio .dsho-v3-btn {
+    min-height: 40px;
+    white-space: normal;
+    max-width: 100%;
+    font-size: 13px;
+  }
+  .dsho-v3-studio .dsho-v3-row,
+  .dsho-v3-studio .dsho-v3-row-between {
+    flex-wrap: wrap !important;
+  }
+  .dsho-v3-studio :is(.dsho-v3-input, .dsho-v3-select, .dsho-v3-textarea) {
+    font-size: 16px;
+    min-height: 44px;
+  }
+  .dsho-v3-studio .dsho-v3-backdrop {
+    align-items: end;
+    justify-items: center;
+    padding: 0;
+  }
+  .dsho-v3-studio .dsho-v3-modal {
+    width: 100%;
+    max-height: 92dvh;
+    border-radius: 18px 18px 0 0;
+    max-width: none;
+  }
+  .dsho-v3-studio :is(.dsho-v3-modal-header, .dsho-v3-modal-footer, .dsho-v3-modal-body) {
+    padding: 14px;
+  }
+  .dsho-v3-studio .dsho-v3-modal-footer {
+    padding-bottom: calc(14px + env(safe-area-inset-bottom));
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .dsho-v3-studio .dsho-v3-wizard-steps {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    font-size: 12px;
+  }
+}
+@container octo (max-width:700px) {
+  .dsho-v3-studio .dsho-v3-shell {
+    height: 100%;
+    flex: 1 1 100%;
+    min-height: 0;
+  }
+  .oc-layout {
+    flex: 1;
+    min-height: 0;
+    align-items: stretch;
+  }
+  .oc-content {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    padding-bottom: 0;
+  }
+  .oc-content .dsho-v3-tabs {
+    position: static;
+    order: 10;
+    flex: none;
+  }
+  .oc-content .oc-identity {
+    position: static;
+    flex: none;
+  }
+  .oc-content main {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+  .oc-content main > *,
+  .oc-content main .dsho-v3-view > * {
+    flex: none;
+    min-width: 0;
+  }
+  .dsho-v3-studio .dsho-v3-header {
+    padding: 6px 11px;
+    gap: 5px;
+  }
+  .dsho-v3-studio .dsho-v3-header-actions {
+    width: auto;
+    flex-wrap: nowrap;
+    gap: 3px;
+  }
+  .dsho-v3-header .dsho-v3-btn {
+    font-size: 12px;
+    padding: 6px;
+    min-height: 36px;
+  }
+  .dsho-v3-studio .dsho-v3-brand-title .dsho-v3-badge {
+    display: none;
+  }
+  .dsho-v3-studio .dsho-v3-brand-title h1 {
+    font-size: 14px;
+    white-space: nowrap;
+  }
+  .oc-content .dsho-v3-card .dsho-v3-row-between > small {
+    max-width: 100%;
+  }
+}
+@container octo (max-width:375px) {
+  .dsho-v3-studio .dsho-v3-logo {
+    display: none;
+  }
+  .dsho-v3-header .dsho-v3-btn {
+    padding: 5px;
+  }
+}

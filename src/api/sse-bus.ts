@@ -12,6 +12,9 @@ export const DEFAULT_HEARTBEAT_MS = 25_000
 interface SseClient {
   readonly res: HttpResponseLike
   readonly cleanup: () => void
+  readonly drain: () => void
+  // undefined = writable, 0 = waiting for drain, positive = last missed version.
+  skippedVersion?: number
 }
 
 function formatFrame(id: number, eventName: string, data: unknown): string {
@@ -60,13 +63,26 @@ export class SseBus {
       req.off?.('close', onClose)
       res.off?.('close', onClose)
       res.off?.('error', onClose)
+      res.off?.('drain', client.drain)
       this.clients.delete(client)
       if (this.clients.size === 0) {
         this.stopHeartbeat()
       }
     }
 
-    const client: SseClient = { res, cleanup: onClose }
+    const client: SseClient = {
+      res,
+      cleanup: onClose,
+      drain: () => {
+        const missed = client.skippedVersion
+        client.skippedVersion = undefined
+        if (detached || !missed) return
+        const stale: SseEvent = {
+          type: 'snapshot.stale', version: missed, reason: 'backpressure', ts: Date.now(),
+        }
+        this.safeWrite(client, formatFrame(this.nextEventId++, stale.type, stale))
+      },
+    }
     this.clients.add(client)
     this.ensureHeartbeat()
 
@@ -97,7 +113,7 @@ export class SseBus {
     if (this.closed || this.clients.size === 0) return
     const frame = formatFrame(this.nextEventId++, event.type, event)
     for (const client of [...this.clients]) {
-      this.safeWrite(client, frame)
+      this.safeWrite(client, frame, event.version)
     }
   }
 
@@ -118,13 +134,26 @@ export class SseBus {
     this.clients.clear()
   }
 
-  private safeWrite(client: SseClient, chunk: string): void {
+  private safeWrite(client: SseClient, chunk: string, version?: number): void {
     if (client.res.writableEnded || client.res.destroyed) {
       client.cleanup()
       return
     }
+    if (client.skippedVersion !== undefined) {
+      if (version !== undefined) client.skippedVersion = version
+      return
+    }
     try {
-      client.res.write(chunk)
+      // write(false) accepted this frame. Never buffer further deltas in JS.
+      if (client.res.write(chunk) === false) {
+        if (!client.res.once) {
+          client.cleanup()
+          client.res.end()
+          return
+        }
+        client.skippedVersion = 0
+        client.res.once('drain', client.drain)
+      }
     } catch {
       client.cleanup()
     }

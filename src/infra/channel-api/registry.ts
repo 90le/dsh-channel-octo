@@ -114,6 +114,8 @@ const scopeResolve: Middleware = async (state, next) => {
 const liveAccessCheck: Middleware = async (state, next) => {
   const { definition, services, sender, signal } = state
   const scope = state.scope!
+  // Handler-specific verification never overrides the account sender policy.
+  if (services.config.senderPolicy === 'allowlist' && !services.config.allowed.has(sender)) fail('requester_not_allowed')
   if (definition.skipDefaultAccess) {
     state.access = {}
     return next()

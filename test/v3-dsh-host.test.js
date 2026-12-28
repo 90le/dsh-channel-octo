@@ -931,3 +931,180 @@ describe('ApprovalAdapter & QuestionBridge (no deferred forms)', () => {
     assert.ok(receipts[2].title.includes('审批回执'))
   })
 })
+
+for (const timing of ['claimed', 'late', 'unclaimed']) {
+  it('native steer ownership ' + timing, async () => {
+    const bus = createEventBus()
+    const inbox = makeFakeInbox()
+    const scoped = {
+      get: name => name === 'tools' ? { restrict: () => () => {}, guard: () => () => {} } : undefined,
+      on: bus.on,
+    }
+    let submit, accepted, reservations = 0
+    const agent = {
+      id: 'sess-steer', status: 'idle', session: { id: 'sess-steer', seq: 1, header: { cwd: '/ws' } },
+      ctx: scoped, inbox, dispatch: { emit: bus.emit }, whenIdle: async () => {}, kick() {}, wakeDriver() {},
+      steer(message) {
+        bus.emit('agent/inbox/inserted', {agent,message})
+        if (timing === 'claimed') bus.emit('agent/inbox/claimed', {agent,message,turn:1})
+        else inbox.nextStep.push(message)
+      },
+      followup(message) {
+        this.status = 'running'
+        bus.emit('agent/inbox/inserted', {agent,message})
+        bus.emit('agent/inbox/claimed', {agent,message,turn:1})
+        const offer = () => submit('change', () => { reservations++ })
+        const answer = text => bus.emit('session/event', this.session, {
+          type:'assistant/message', data:{turn:1,message:{content:[{type:'text',text}]}},
+        })
+        answer('old')
+        if (timing !== 'late') accepted = offer()
+        if (timing === 'claimed') answer('corrected')
+        bus.emit('session/event', this.session, {type:'turn/end',data:{turn:1,reason:{kind:'completed'}}})
+        if (timing === 'late') accepted = offer()
+        this.status = 'idle'
+      },
+    }
+    const ctx = {
+      get: () => undefined, logger: () => ({ info() {}, warn() {}, error() {} }), on: bus.on,
+      agents: {get: () => undefined, list: () => [], create: async opts => {
+        await opts.setup(scoped, agent)
+        return {agent, dispose: async () => {}}
+      }},
+      agentDefaultModel: { currentSelection: () => ({ provider:'deepseek',model:'deepseek-chat' }) },
+      agentPresets: {defaultId:'standard',mount:async()=>{}}, sessions:{flush:async()=>{}},
+    }
+    const host = new DshHost(ctx, '/ws', 5000, { permission:'text-only' })
+    const result = host.run({session_id:agent.id, created:false},'first',()=>{},new AbortController().signal,
+      undefined,()=>{},5000,false,{onSteer: fn => { submit = fn }})
+    if (timing === 'unclaimed') await assert.rejects(result, /prompt_discarded|session_turn_failed/)
+    else assert.equal(await result,timing === 'late' ? 'old' : 'corrected')
+    assert.equal(accepted,timing !== 'late')
+    assert.equal(reservations,timing === 'late' ? 0 : 1)
+    assert.equal(inbox.nextStep.length,0)
+    assert.equal(submit,undefined)
+  })
+}
+
+// Match the DSH driver's cancel(keepInbox) -> wake -> claim sequence.
+// A full first answer here would be waste even if it never reached Octo.
+async function interruptScenario(mode) {
+  const bus = createEventBus()
+  const inbox = makeFakeInbox()
+  const ctrl = new AbortController()
+  const scoped = {
+    on: bus.on,
+    get: name => name === 'tools' ? { restrict: () => () => {}, guard: () => () => {} } : undefined,
+  }
+  const events = { cancels: [], wakes: 0, claims: [], full: 0, reserved: 0, keep: [] }
+  let submit, cause
+  const session = { id: 'interrupt', seq: 1, header: { cwd: '/ws' } }
+  const emit = (type, turn, info = {}) => bus.emit('session/event', session, {type,data:{turn,...info}})
+  const answer = (turn,text,interrupted=false) => emit('assistant/message',turn,{
+    interrupted,message:{content:[{type:'text',text}]},
+  })
+  const agent = {
+    id:session.id, status:'idle', session, ctx:scoped, inbox, dispatch:{emit:bus.emit},
+    whenIdle:async()=>{}, kick(){}, wakeDriver(){},
+    cancel(reason,options) { cause=reason; events.cancels.push(reason.kind); events.keep.push(options?.keepInbox) },
+    wake(){ events.wakes++ },
+    steer(message){
+      inbox.nextStep.push(message)
+      bus.emit('agent/inbox/inserted',{agent,message})
+    },
+    followup(message){
+      this.status='running'
+      const claim=(m,turn)=>{
+        events.claims.push(turn)
+        bus.emit('agent/inbox/claimed',{agent,message:m,turn})
+      }
+      const stream=(type,chunk)=>bus.emit('agent/assistant-stream',{agent,frame:{type,turn:1,attemptId:'s:1',chunk}})
+      const offer=()=>submit('revise',()=>events.reserved++)
+      bus.emit('agent/inbox/inserted',{agent,message})
+      claim(message,1)
+      if(mode==='early') offer()
+      stream('start')
+      if(mode==='tool') stream('chunk',{type:'tool-call-delta'})
+      if(mode==='finished') stream('chunk',{type:'finish'})
+      if(mode==='ended') stream('end')
+      if(mode==='text') stream('chunk',{type:'text-delta',text:'partial'})
+      if(mode!=='early') offer()
+      if(mode==='burst') offer()
+      if(mode==='stop') ctrl.abort(new Error('external_stop'))
+      if(mode==='stop') { this.status='idle'; return }
+      let turn=1
+      if(cause){
+        if(mode==='text') answer(1,'partial',true)
+        emit('turn/end',1,{reason:{kind:'aborted',reason:mode==='wrong'?{kind:'user'}:cause}})
+        turn++
+      }else{
+        events.full++
+        answer(1,'long obsolete answer')
+      }
+      for(const m of inbox.nextStep.splice(0)) claim(m,turn)
+      emit('step/start',turn,{step:1})
+      if (mode === 'repeat') {
+        cause = undefined
+        bus.emit('agent/assistant-stream', {agent, frame:{type:'start',turn,attemptId:'s:2'}})
+        offer()
+        if (cause) {
+          emit('turn/end',turn,{reason:{kind:'aborted',reason:cause}})
+          turn++
+          for (const m of inbox.nextStep.splice(0)) claim(m,turn)
+          emit('step/start',turn,{step:1})
+        }
+      }
+      answer(turn,'corrected')
+      emit('turn/end',turn,{reason:{kind:'completed'}})
+      this.status='idle'
+    },
+  }
+  if(mode==='unsupported') delete agent.wake
+  const ctx = {
+    get:()=>undefined,logger:()=>({info(){},warn(){},error(){}}),on:bus.on,
+    agents:{get:()=>undefined,list:()=>[],create:async opts=>{
+      await opts.setup(scoped,agent)
+      return {agent,dispose:async()=>{}}
+    }},
+    agentDefaultModel:{currentSelection:()=>({provider:'deepseek',model:'deepseek-chat'})},
+    agentPresets:{defaultId:'standard',mount:async()=>{}},sessions:{flush:async()=>{}},
+  }
+  if(mode==='borrowed'){
+    ctx.agents.get=()=>agent
+    ctx.agents.list=()=>[agent]
+    ctx.agentPresets.composedPreset=()=>'standard'
+  }
+  const host = new DshHost(ctx,'/ws',5000,{permission:'text-only'})
+  const result=host.run({session_id:agent.id,created:mode==='borrowed'},'first',()=>{},ctrl.signal,undefined,()=>{},5000,false,
+    {onSteer:fn=>{submit=fn}})
+  return {result,events,inbox}
+}
+
+it('successive corrections may interrupt separate streams on one session', async () => {
+  const { result, events, inbox } = await interruptScenario('repeat')
+  assert.equal(await result, 'corrected')
+  assert.deepEqual(events.claims, [1, 2, 3])
+  assert.deepEqual(events.cancels, ['hook', 'hook'])
+  assert.deepEqual(events.keep, [true, true])
+  assert.equal(events.wakes, 2)
+  assert.equal(inbox.nextStep.length, 0)
+})
+
+for(const mode of ['early','thinking','text','burst','tool','ended','finished','borrowed','unsupported','wrong','stop']){
+  it('steer preemption '+mode, async()=>{
+    const {result,events,inbox}=await interruptScenario(mode)
+    if(mode==='wrong'||mode==='stop'){
+      await assert.rejects(result)
+      assert.equal(inbox.nextStep.length,0)
+      return
+    }
+    assert.equal(await result,'corrected')
+    const cut=!['tool','ended','finished','borrowed','unsupported'].includes(mode)
+    assert.equal(events.full,cut?0:1)
+    assert.deepEqual(events.cancels,cut?['hook']:[])
+    assert.deepEqual(events.keep,cut?[true]:[])
+    assert.equal(events.wakes,cut?1:0)
+    assert.equal(events.reserved,mode==='burst'?2:1)
+    assert.deepEqual(events.claims,mode==='burst'?[1,2,2]:[1,cut?2:1])
+  })
+}

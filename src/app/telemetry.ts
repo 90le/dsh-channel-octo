@@ -75,9 +75,11 @@ function average(values: readonly number[]): number | null {
   return Math.max(0, Math.round(sum / values.length))
 }
 
-function p95(values: readonly number[]): number | null {
+function p95(values: number[]): number | null {
   if (values.length === 0) return null
-  const sorted = [...values].sort((a, b) => a - b)
+  // These are disposable projections, never the time-ordered sample window.
+  // Native numeric sort avoids a JS comparator per comparison on large windows.
+  const sorted = values.length < 64 ? values.sort((a, b) => a - b) : new Float64Array(values).sort()
   const index = Math.min(sorted.length - 1, Math.max(0, Math.ceil(sorted.length * 0.95) - 1))
   return Math.max(0, Math.round(sorted[index] ?? 0))
 }
@@ -93,7 +95,7 @@ export class AccountTelemetry {
   readonly #now: () => number
   readonly #startedAt: string
   #updatedAt: string
-  #activeTurns = 0
+  readonly #activeTurns = new Set<TurnHandle>()
   #reviewCount = 0
 
   readonly #turns: TurnSample[] = []
@@ -134,20 +136,16 @@ export class AccountTelemetry {
   }
 
   beginTurn(startMs = this.#now()): TurnHandle {
-    this.#activeTurns += 1
     this.#touch(startMs)
     let ttftMs: number | undefined
-    let finished = false
-    return {
+    const handle: TurnHandle = {
       markTtft: (nowMs = this.#now()) => {
-        if (finished || ttftMs !== undefined) return
+        if (!this.#activeTurns.has(handle) || ttftMs !== undefined) return
         ttftMs = safeDuration(nowMs - startMs)
         this.#touch(nowMs)
       },
       finish: (outcome: TurnOutcome, nowMs = this.#now()) => {
-        if (finished) return
-        finished = true
-        this.#activeTurns = Math.max(0, this.#activeTurns - 1)
+        if (!this.#activeTurns.delete(handle)) return
         this.recordTurn({
           outcome,
           durationMs: nowMs - startMs,
@@ -156,6 +154,15 @@ export class AccountTelemetry {
         })
       },
     }
+    this.#activeTurns.add(handle)
+    return handle
+  }
+
+  /** Settle exactly the handles left behind by a runtime that exceeded its drain deadline. */
+  endGeneration(nowMs = this.#now()): number {
+    const remaining = this.#activeTurns.size
+    for (const turn of this.#activeTurns) turn.finish('stopped', nowMs)
+    return remaining
   }
 
   recordTurn(sample: {
@@ -244,7 +251,7 @@ export class AccountTelemetry {
       turnsSucceeded,
       turnsFailed,
       turnsStopped,
-      activeTurns: this.#activeTurns,
+      activeTurns: this.#activeTurns.size,
       avgTtftMs: average(ttfts),
       p95TtftMs: p95(ttfts),
       avgDurationMs: average(durations),

@@ -19,6 +19,7 @@ import type {
   ProactiveRoute,
   ProactiveRoutesResponse,
   ReviewListResponse,
+  ReviewListOptions,
   SaveOverrideInput,
   ServerEndpointInput,
   SseEvent,
@@ -96,7 +97,7 @@ export interface OctoAppController {
   reconcileSessions?(): MaybePromise<void>
   refreshNavigation?(): MaybePromise<void>
   overview(): MaybePromise<OverviewResponse>
-  subscribeEvents?(listener: (event: SseEvent) => void): () => void
+  subscribeEvents?(listener: (event: SseEvent) => void, interested?: () => boolean): () => void
   options(): MaybePromise<AccountOptionsResponse>
   saveServer(input: ServerEndpointInput): MaybePromise<unknown>
   verify(token: string, accountId?: string): MaybePromise<VerifyTokenResponse>
@@ -115,13 +116,13 @@ export interface OctoAppController {
   ): MaybePromise<WorkspaceInstructionSaveResult>
   listOverrides?(accountId: string): MaybePromise<OverridesResponse>
   saveOverride?(accountId: string, input: SaveOverrideInput): MaybePromise<OverridesResponse>
-  listChannels?(accountId: string, opts?: { readonly refresh?: boolean }): MaybePromise<ChannelListResponse>
+  listChannels?(accountId: string, opts?: { readonly refresh?: boolean; readonly signal?: AbortSignal }): MaybePromise<ChannelListResponse>
   listProactiveRoutes?(accountId: string): MaybePromise<ProactiveRoutesResponse>
   saveProactiveRoute?(accountId: string, input: ProactiveRouteMutationInput): MaybePromise<ProactiveRoutesResponse>
   proactivePush?(accountId: string, input: ProactivePushRequest): MaybePromise<ProactivePushResult>
   telemetry?(accountId: string): MaybePromise<TelemetrySnapshot>
   doctor?(accountId: string): MaybePromise<DoctorReport>
-  listReviews?(accountId: string): MaybePromise<ReviewListResponse>
+  listReviews?(accountId: string, options?: ReviewListOptions): MaybePromise<ReviewListResponse>
   disposeReview?(accountId: string, seq: number, action: 'archive' | 'dismiss' | 'requeue'): MaybePromise<unknown>
   ecoCliStatus?(opts?: { readonly refresh?: boolean }): MaybePromise<EcoCliStatus>
   checkEcoCliUpdate?(): MaybePromise<EcoUpdateCheck>
