@@ -421,6 +421,22 @@ export class OctoClient {
 
   // --- Transport ---
 
+  // Only access reads and a final edit of an existing card with the same sequence.
+  // Never retry a send, admission denial, malformed response or caller cancellation.
+  async #recoverOnce(path: string, body: string, signal: AbortSignal | undefined, timeout: number): Promise<unknown> {
+    const start = performance.now()
+    try {
+      return await this.requestRaw(path, body, signal, { timeout })
+    } catch (error) {
+      signal?.throwIfAborted()
+      if (!(error instanceof OctoError) ||
+        !['transport_timeout', 'transport_disconnected'].includes(error.code)) throw error
+      const remaining = Math.floor(timeout + 1500 - (performance.now() - start))
+      if (remaining <= 0) throw error
+      return this.requestRaw(path, body, signal, { timeout: Math.min(remaining, timeout) })
+    }
+  }
+
   async requestRaw(
     path: string,
     body?: BodyInit | null,
@@ -480,6 +496,12 @@ export class OctoClient {
     } catch (error) {
       if (signal?.aborted) throw signal.reason
       if (error instanceof OctoError) throw error
+      if (deadline.signal.aborted) throw new OctoError('transport_timeout')
+      const code = (error as { cause?: { code?: unknown } } | null)?.cause?.code
+      if (typeof code === 'string' && ['ECONNRESET', 'ETIMEDOUT', 'EAI_AGAIN', 'UND_ERR_SOCKET',
+        'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT'].includes(code)) {
+        throw new OctoError('transport_disconnected')
+      }
       throw new OctoError('transport_or_invalid_response')
     } finally {
       clearTimeout(timer)
@@ -778,9 +800,9 @@ export class OctoClient {
         }
         return true
       }
-      const result = await this.requestRaw('/v1/bot/messages/sync', JSON.stringify({
+      const result = await this.#recoverOnce('/v1/bot/messages/sync', JSON.stringify({
         channel_id: sender, channel_type: 1, start_message_seq: 0, end_message_seq: 0, limit: 1, pull_mode: 0,
-      }), signal, { timeout: 5000 })
+      }), signal, 5000)
       if (!isPlainObject(result) || (result['messages'] !== null && !Array.isArray(result['messages']))) {
         throw new OctoError('invalid_access_response')
       }
@@ -1542,13 +1564,15 @@ export class OctoClient {
     signal?: AbortSignal,
   ): Promise<void> {
     const update = { card_seq: seq, ...(transient ? { transient: true } : {}) }
-    await this.requestRaw('/v1/bot/message/edit', JSON.stringify({
+    const body = JSON.stringify({
       ...route,
       message_id: id,
       ...(frame['template_ref']
         ? { ...frame, ...update }
         : { content_edit: JSON.stringify({ type: 17, ...frame, ...update }) }),
-    }), signal, { timeout: 2500 })
+    })
+    if (transient) await this.requestRaw('/v1/bot/message/edit', body, signal, { timeout: 2500 })
+    else await this.#recoverOnce('/v1/bot/message/edit', body, signal, 2500)
   }
 
   async typing(route: { readonly channel_id: string; readonly channel_type: ChannelType }, signal?: AbortSignal): Promise<void> {

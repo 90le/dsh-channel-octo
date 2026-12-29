@@ -325,6 +325,8 @@ export const zh = {
   fieldGroupCommands: '群聊斜杠命令',
   cmdPolicyOff: '关闭',
   cmdPolicySafe: '仅安全命令',
+  dmSafeHint: '私聊可用 /new 开启新会话、/stop 停止任务、/help 查看命令。不会开启群命令。',
+  dmOffHint: '私聊中的 /new、/stop 等命令不生效。选择“仅安全命令”并保存后启用。',
   fieldAllowFiles: '允许收发文件附件',
   fieldCreatePaused: '先保存为停用，确认接收范围后再手动启用',
   savePaused: '保存为停用',

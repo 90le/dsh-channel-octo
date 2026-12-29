@@ -45,6 +45,70 @@ function fixture(t, now) {
   return { store, runner, calls, dsh, api, account, add, run, channelApi, telemetry }
 }
 
+test('plain queue replies avoid all tool schemas without disabling normal or steer turns', async t => {
+  const { account, dsh, channelApi, add, run } = fixture(t, Date.now)
+  account.permission = 'workspace-write'
+  let builds = 0
+  channelApi.buildToolSpecs = () => { builds++; return { specs: [{}] } }
+  const routes = []
+  dsh.run = async (_s, _p, _c, _a, _r, _stage, _timeout, allowed, extras) => {
+    routes.push([allowed, !!extras.channelTools, !!extras.approval])
+    return 'answer'
+  }
+  await run(add('请只回复 GLM-FIX-01'))
+  await run(add('不调用工具，写一篇约800字的徒步计划'))
+  await run(add('请只回复 README 的内容'))
+  await run(add('读取文件后请只回复 OK'))
+  account.sendMode = 'steer'
+  await run(add('请只回复 OK'))
+  assert.deepEqual(routes, [false, false, true, true, true].map(x => [x, x, x]))
+  assert.equal(builds, 3)
+})
+
+test('a slow terminal edit never lets the progress ticker reopen a failed task', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] })
+  let now = 10000
+  const { api, add, run } = fixture(t, () => now)
+  const edits = []
+  const pending = Promise.withResolvers()
+  api.verifyLiveAccess = async () => { throw new Error('transport_timeout') }
+  api.editProgress = async (_, _id, _frame, _seq, transient) => {
+    edits.push(transient)
+    if (!transient) await pending.promise
+  }
+  const task = run(add())
+  await tick()
+  now += 2600
+  t.mock.timers.tick(2600)
+  pending.resolve()
+  await task
+  assert.deepEqual(edits, [false])
+})
+
+test('slow progress updates do not stack or delay a terminal frame', async t => {
+  let now = 10000
+  const { api, dsh, add, run } = fixture(t, () => now)
+  const edits = []
+  const pending = Promise.withResolvers()
+  api.editProgress = async (_, id, frame, seq, transient) => {
+    edits.push([seq, transient])
+    if (transient) await pending.promise
+  }
+  dsh.run = async (_s, _p, _c, _a, _r, _stage, _timeout, _allowed, extras) => {
+    for (let i = 1; i <= 6; i++) {
+      now += 1500
+      extras.onStream({ kind: 'answering', chars: i })
+    }
+    return 'answer'
+  }
+  const task = run(add())
+  await tick()
+  const observed = edits.map(x => x[1])
+  pending.resolve()
+  await task
+  assert.deepEqual(observed, [true, false])
+})
+
 test('TTFT uses the first answer delta, not inbox claim, reasoning, or a status callback', async t => {
   let clock = 10000
   const { telemetry, dsh, add, run, api } = fixture(t, () => clock)
@@ -466,12 +530,16 @@ test('ordinary elapsed progress updates avoid canonical frame hashing but retain
     edits.push([seq, transient])
   }
   f.dsh.run = async (_s,_p,_c,_signal,_rules,stage) => {
+    // Let the resolved mock HTTP request settle before advancing virtual time.
     now += 1500
     stage('responding')
+    await tick()
     now += 1800
     stage('responding')
+    await tick()
     now += 3600000
     stage('responding')
+    await tick()
     now += 1500
     stage('responding')
     return 'done'
@@ -662,6 +730,7 @@ test('a corrected host turn clears abandoned progress counters without another c
   f.dsh.run = async (_s,_p,_c,_sig,_r,stage,_timeout,_tools,extras) => {
     clock += 1500
     extras.onStream({ kind:'answering', chars:500 })
+    await tick()
     stage('steered')
     clock += 1500
     extras.onStream({ kind:'thinking', chars:3 })

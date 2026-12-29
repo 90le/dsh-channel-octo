@@ -731,7 +731,7 @@ describe('ApprovalAdapter & QuestionBridge (no deferred forms)', () => {
     assert.equal(sent.length, 1)
   })
 
-  it('recovers from SessionAlreadyExistsError on create by resuming and calling onCreated', async () => {
+  function existingSession() {
     const bus = createEventBus()
     const scoped = {
       get: (name) => (name === 'tools' ? { restrict: () => () => {}, guard: () => () => {} } : undefined),
@@ -764,7 +764,6 @@ describe('ApprovalAdapter & QuestionBridge (no deferred forms)', () => {
     }
 
     let resumed = 0
-    let createdCalled = 0
     const ctx = {
       get: () => undefined,
       logger: () => ({ info() {}, warn() {}, error() {} }),
@@ -789,6 +788,34 @@ describe('ApprovalAdapter & QuestionBridge (no deferred forms)', () => {
       sessions: { flush: async () => {} },
     }
 
+    return { ctx, agent, resumeCount: () => resumed }
+  }
+
+  it('applies an explicit model to a resumed session before dispatch and preserves inherited choices', async () => {
+    const { ctx, agent } = existingSession()
+    const target = { provider: 'zai-coding-cn', model: 'glm-5.3-flash', reasoningEffort: 'max' }
+    let current = { provider: 'magpie', model: 'old' }
+    const routes = [], selections = []
+    agent.model = { current: () => current, select(value) { selections.push(value); current = value } }
+    const send = agent.followup.bind(agent)
+    agent.followup = msg => { routes.push(current); send(msg) }
+    const run = profile => new DshHost(ctx, '/ws', 5000, { permission: 'text-only', ...profile })
+      .run({ session_id: agent.id, created: true }, 'hello', () => {}, new AbortController().signal)
+    const old = current
+    await run({})
+    await run(target)
+    await run(target)
+    assert.deepEqual(routes, [old, target, target])
+    assert.deepEqual(selections, [target])
+    current = old
+    agent.model.select = () => {}
+    await assert.rejects(run(target), /model_configuration_changed/)
+    assert.equal(routes.length, 3)
+  })
+
+  it('recovers from SessionAlreadyExistsError on create by resuming and calling onCreated', async () => {
+    const { ctx, resumeCount } = existingSession()
+    let createdCalled = 0
     const host = new DshHost(ctx, '/ws', 5_000, { permission: 'text-only' })
     const reply = await host.run(
       { session_id: 'sess-existing', created: false },
@@ -798,7 +825,7 @@ describe('ApprovalAdapter & QuestionBridge (no deferred forms)', () => {
       undefined,
     )
     assert.equal(reply, 'resumed ok')
-    assert.equal(resumed, 1)
+    assert.equal(resumeCount(), 1)
     assert.equal(createdCalled, 1)
   })
 

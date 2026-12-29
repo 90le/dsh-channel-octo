@@ -1,4 +1,4 @@
-# DSH Channel Octo (`v3.4.0`)
+# DSH Channel Octo (`v3.4.1`)
 
 Connect **Octo IM** natively to **DeepSeek Harness (DSH) Web** (`>=0.3.0`, tested on `0.3.0-rc.4` and `0.4.0-alpha.1`). Completely rewritten in **Strict TypeScript + React TSX + esbuild** with **zero new runtime dependencies** (only `mdast-util-from-markdown` and `ws`).
 
@@ -15,7 +15,7 @@ Requirements:
 - An Octo Bot token (User Bot `bf_` for DMs/groups/threads; App Bot `app_` for authorized DMs only)
 
 ```sh
-dsh plugin --profile web add /absolute/path/dsh-channel-octo-3.4.0.tgz
+dsh plugin --profile web add /absolute/path/dsh-channel-octo-3.4.1.tgz
 # or from GitHub
 dsh plugin --profile web add github:90le/dsh-channel-octo
 ```
@@ -24,7 +24,13 @@ Restart DSH Web, open **Octo Studio** in the sidebar, and click **+ Add Bot** to
 
 ---
 
-## Octo Studio in v3.4.0
+## Changes in v3.4.1
+
+- Check explicit model choices on session resume. Some text-only Queue requests in direct messages omit tool definitions.
+- Reuse unchanged messages still visible in the current session. On compatible DSH hosts, native batch replacements reduce duplicate historical snapshots while retaining the original events. Back up sessions before upgrading.
+- Retry a direct-message access read or final card edit once on selected transport failures. Unconfirmed sends still require review. The private command selector now explains each setting.
+
+## Octo Studio in v3.4.1
 
 Select a bot in the sidebar or tap its name on mobile. Use Overview, Settings, Push and Health for the selected account. Changes to workspaces, models and permissions may reconnect a bot.
 

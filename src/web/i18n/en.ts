@@ -327,6 +327,8 @@ export const en: Record<I18nKey, string> = {
   fieldGroupCommands: 'Group slash commands',
   cmdPolicyOff: 'Off',
   cmdPolicySafe: 'Safe commands',
+  dmSafeHint: 'Use /new for a fresh chat, /stop to cancel, or /help in DMs. Group settings stay unchanged.',
+  dmOffHint: 'DM commands such as /new and /stop are disabled. Select Safe commands and save to enable them.',
   fieldAllowFiles: 'Allow file attachments',
   fieldCreatePaused: 'Save as paused and enable manually after reviewing who can reach this bot',
   savePaused: 'Save as paused',

@@ -1,4 +1,4 @@
-# DSH Channel Octo (`v3.4.0`)
+# DSH Channel Octo (`v3.4.1`)
 
 将 **Octo IM** 原生接入 **DeepSeek Harness (DSH) Web**（`>=0.3.0`，兼容 `0.4.x+`）。基于全栈 **Strict TypeScript + React TSX + esbuild** 彻底重写，运行时仅保留 **`mdast-util-from-markdown` + `ws`** 两个依赖（零新增运行时依赖），直接使用 DSH 的原生会话、模型、预设、工具、审批与压缩能力。
 
@@ -17,7 +17,7 @@
 1. 安装插件：
 
    ```sh
-   dsh plugin --profile web add /absolute/path/dsh-channel-octo-3.4.0.tgz
+   dsh plugin --profile web add /absolute/path/dsh-channel-octo-3.4.1.tgz
    # 或直接从 GitHub 安装
    dsh plugin --profile web add github:90le/dsh-channel-octo
    ```
@@ -29,7 +29,13 @@
 
 ---
 
-## v3.4.0 工作台
+## v3.4.1 更新说明
+
+- 恢复会话时核对显式选择的模型。Queue 私聊中明确要求不使用工具的写作和部分纯文本回复可省去工具定义。
+- 私聊近期消息只补充当前会话可见历史中缺少或已变更的记录。支持原生批量替换的 DSH 可合并旧快照中的重复信息，保留原始事件。升级前请备份会话。
+- 私聊权限读取和同卡终态编辑遇指定传输故障可重试一次。正文发送结果不明时仍需人工复核。私聊命令选项新增启用说明。
+
+## v3.4.1 工作台
 
 在左侧选择机器人。手机上点击当前机器人名称切换账号，底部导航提供总览、配置、推送和诊断。工作区路径、模型和权限等变更可能重新连接机器人，建议先确认任务已结束。
 

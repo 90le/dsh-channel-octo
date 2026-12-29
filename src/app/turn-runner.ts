@@ -134,6 +134,8 @@ interface LaneProgress {
 }
 
 interface ProgressCard {
+  editing?: boolean
+  terminal?: boolean
   messageId?: string
   seq: number
   deduper?: ProgressFrameDeduper
@@ -871,6 +873,8 @@ export class TurnRunner {
     signal: AbortSignal,
   ): Promise<void> {
     const isTerminal = phase === 'completed' || phase === 'stopped' || phase === 'error'
+    if (progress.terminal) return
+    if (isTerminal) progress.terminal = true
     if (!progress.messageId) {
       if (account.progress !== 'off' && !isTerminal) {
         await this.#api.typing(route, signal).catch(() => {})
@@ -880,7 +884,7 @@ export class TurnRunner {
     if (!this.wafState.canSendCard()) return
 
     const nowMs = this.#now()
-    if (!isTerminal && progressThrottled(progress.lastEditMs, nowMs)) {
+    if (!isTerminal && (progress.editing || progressThrottled(progress.lastEditMs, nowMs))) {
       return
     }
 
@@ -907,6 +911,7 @@ export class TurnRunner {
 
     progress.seq += 1
     progress.lastEditMs = nowMs
+    if (!isTerminal) progress.editing = true
     try {
       await this.#api.editProgress(
         route,
@@ -919,6 +924,8 @@ export class TurnRunner {
       if (phase === 'completed') progress.lane.completed = { ...timing, ttftMs: extras.ttftMs, step: extras.step }
     } catch (error) {
       this.recordCardError(error)
+    } finally {
+      if (!isTerminal) progress.editing = false
     }
   }
 
@@ -1202,7 +1209,11 @@ export class TurnRunner {
           (current.toolScope === 'owner' && job.sender === (config.ownerUid ?? this.#ownerUid)) ||
           (current.toolScope === 'private' && job.channel_type === 1)
       const admittedScope = inScope(account, botConfig)
-      const toolsAllowed = account.permission !== 'text-only' && admittedScope
+      // Only unambiguous standalone text requests. Steer may change the task mid-turn.
+      const plainReply = account.sendMode === 'queue' && job.channel_type === 1 && !job.ambient
+        && !rawAttachments.length && !order && promptText === job.input
+        && /^(?:请?只回复[ \t]+[A-Za-z0-9_-]{1,80}[。!！]?\s*$|不调用工具[，,。])/u.test(promptText.trim())
+      const toolsAllowed = !plainReply && account.permission !== 'text-only' && admittedScope
       // Native channel operations have their own permission checks. DSH may
       // expose them on a turn where workspace tools are unavailable.
       const authorizeChannel = (requireScope = false): boolean => {
@@ -1213,7 +1224,7 @@ export class TurnRunner {
           && permitsRoute({ ...config, botKind: config.botKind ?? current.botKind }, job.sender, job.channel_type, channelId)
       }
       const authorizeTools = () => toolsAllowed && this.#getAccount().permission !== 'text-only' && authorizeChannel(true)
-      const mountedTools = this.#channelApi.buildToolSpecs(route, job.sender)
+      const mountedTools = plainReply ? undefined : this.#channelApi.buildToolSpecs(route, job.sender)
       const routeName = this.#store.navigationName(job.channel_type, channelId)
 
       const runTurn = async (ref: typeof sessionRef): Promise<string> =>
@@ -1281,7 +1292,7 @@ export class TurnRunner {
             ...(toolsAllowed
               ? { approval: { runId: job.message_id, requester: job.sender } }
               : {}),
-            ...(mountedTools.specs.length > 0
+            ...(mountedTools && mountedTools.specs.length > 0
               ? {
                   channelTools: {
                     specs: mountedTools.specs,
@@ -1449,6 +1460,7 @@ export class TurnRunner {
       if (lane.steerUnconfirmed) throw new Error('prompt_discarded')
       if (replyText.length > 0) markFirstText()
       turnFsm.send('commit')
+      stopProgressTicker()
       // A partially committed merged turn cannot be resumed as a single text job.
       if (!this.#store.markJobReady(job.seq, replyText, !lane.merged && deliverables.length === 0 ? { delivery: 'text-v1' } : null)) {
         throw new Error('job_not_running')
@@ -1474,7 +1486,6 @@ export class TurnRunner {
       }
 
       // 10. Prepare deliverables & compose rich media plan (type 14 multi-image + text).
-      stopProgressTicker()
       currentPhase = 'delivering'
       await this.#updateProgressCard(route, progress, reasoningId, account, 'delivering', startMs, liveExtras(), combinedSignal)
       combinedSignal.throwIfAborted()
@@ -1624,6 +1635,7 @@ export class TurnRunner {
       })
       this.#onMetricsChanged?.()
     } catch (error) {
+      stopProgressTicker()
       const cause = error instanceof PartialTextSendError ? error.cause : error
       if (cause instanceof OctoError && cause.status === 429) {
         this.#telemetry.recordRateLimited429(this.#now())

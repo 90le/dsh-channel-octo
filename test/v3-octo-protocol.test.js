@@ -31,6 +31,56 @@ const API_BASE = 'https://im.deepminer.com.cn/api'
 const USER_TOKEN = 'bf_test_secret_token_do_not_leak_999'
 const APP_TOKEN = 'app_test_secret_token_do_not_leak_999'
 
+test('access recovery fails closed after one retry and never retries cancellation', async () => {
+  let calls = 0
+  const controller = new AbortController()
+  const client = new OctoClient({ apiBase: API_BASE, token: USER_TOKEN, fetchImpl: async () => {
+    if (++calls === 3) controller.abort(new Error('caller stopped'))
+    throw new TypeError('disconnected', { cause: { code: 'UND_ERR_SOCKET' } })
+  } })
+  const check = () => client.allowsMessage(userConfig(), { sender: 'user_1', channel_type: 1 }, controller.signal)
+  await assert.rejects(check(), /transport_disconnected/)
+  assert.equal(calls, 2)
+  await assert.rejects(check(), /caller stopped/)
+  assert.equal(calls, 3)
+})
+
+for (const kind of ['access', 'terminal', 'transient', 'send']) {
+  test('bounded Octo recovery for ' + kind, async () => {
+    const route = { channel_type: 1, channel_id: 'user_1' }
+    const requests = []
+    let fault
+    const client = new OctoClient({ apiBase: API_BASE, token: USER_TOKEN,
+      fetchImpl: async (url, init) => {
+        requests.push([url, init.body])
+        if (requests.length === 1) return fault()
+        return jsonResponse({ messages: [] })
+      },
+    })
+    const invoke = () => kind === 'access'
+      ? client.allowsMessage(userConfig(), { ...route, sender: 'user_1' })
+      : kind === 'send' ? client.requestRaw('/v1/bot/sendMessage', '{}')
+        : client.editProgress(route, '123', { title: 'test' }, 4, kind === 'transient')
+    for (const status of [403, 429, 200]) {
+      requests.length = 0
+      fault = () => new Response('invalid', { status })
+      await assert.rejects(invoke())
+      assert.equal(requests.length, 1)
+    }
+    requests.length = 0
+    fault = () => { throw new TypeError('fetch failed', { cause: { code: 'ECONNRESET' } }) }
+    if (kind === 'access' || kind === 'terminal') {
+      const result = await invoke()
+      if (kind === 'access') assert.equal(result, true)
+      assert.equal(requests.length, 2)
+      assert.deepEqual(requests[1], requests[0])
+    } else {
+      await assert.rejects(invoke())
+      assert.equal(requests.length, 1)
+    }
+  })
+}
+
 function jsonResponse(data, status = 200, headers = {}) {
   return new Response(JSON.stringify(data), {
     status,

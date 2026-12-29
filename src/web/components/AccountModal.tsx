@@ -714,7 +714,8 @@ export function AccountModal({
           {focused !== 'filesTitle' && (
             <>
               <div className="dsho-v3-grid-3">
-                <Field label={t('fieldDmCommands')} htmlFor="dsho-acc-dmcmd">
+                <Field label={t('fieldDmCommands')} htmlFor="dsho-acc-dmcmd"
+                  hint={t(dmCommands === 'safe' ? 'dmSafeHint' : 'dmOffHint')}>
                   <select
                     id="dsho-acc-dmcmd"
                     className="dsho-v3-select"

@@ -56,8 +56,23 @@ function wizard(api, account = null, lang = 'zh', kind = 'user') {
   const pauseLabel = () => nodes(render()).find(el =>
     el.type === 'label' && nodes(el.children).some(child => child.id === 'dsho-acc-create-paused'),
   )?.children.at(-1)
-  return { paused, submit, step, pauseLabel }
+  const commands = () => nodes(render()).find(el => el.htmlFor === 'dsho-acc-dmcmd')
+  return { paused, submit, step, pauseLabel, commands }
 }
+
+test('private command field explains off and safe modes and saves only the selected value', async () => {
+  for (const lang of ['zh', 'en']) {
+    const saved = []
+    const ui = wizard({ createAccount: async input => saved.push(input.account.dmCommands) }, null, lang)
+    ui.step(3)
+    const field = ui.commands()
+    assert.match(field.hint, /\/new/)
+    field.children.onChange({ target: { value: 'off' } })
+    assert.match(ui.commands().hint, lang === 'zh' ? /不生效/ : /disabled/i)
+    await ui.submit()
+    assert.deepEqual(saved, ['off'])
+  }
+})
 
 test('create wizard defaults to immediate start and edit never changes enabled state', async () => {
   const saved = []
